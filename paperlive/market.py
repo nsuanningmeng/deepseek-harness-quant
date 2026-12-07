@@ -25,6 +25,10 @@ SHANGHAI = timezone(timedelta(hours=8))
 _BAOSTOCK_LOCK = threading.RLock()
 _QUOTE_ORIGIN = "https://qt.gtimg.cn"
 _STATEMENT = re.compile(r'v_((?:sh|sz)\d{6})="([^"\r\n]*)"\s*;?')
+# Near-one-price tolerance for the lot counter (see _cumulative_shares).
+_NEAR_FLAT_RANGE = Decimal("0.005")
+_LOT_ROUNDING_SHARES = 50
+_TURNOVER_ROUNDING_YUAN = Decimal("1")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -101,10 +105,18 @@ def _cumulative_shares(fields, last, low, high):
         raise ValueError("supplier cumulative volume and turnover disagree")
 
     # Each traded share contributed between low and high yuan to the amount.
-    # The lot counter omits any final partial lot; do not report guessed shares.
+    # The lot counter may round the final partial lot; do not report guessed shares.
     lots = raw * 100
     uses_shares = low * raw <= amount <= high * raw
     uses_lots = low * lots <= amount <= high * (lots + 99)
+    if not uses_shares and not uses_lots and high - low <= low * _NEAR_FLAT_RANGE:
+        # One-price / near-one-price boards (limit-up open, auction-only frame)
+        # leave no price range to absorb counter rounding. Tencent rounds the lot
+        # counter to the nearest lot (2026-11-24 002384.SZ: 192,938,573 shares
+        # shown as 1,929,386 lots) and turnover to whole yuan, so the true volume
+        # can be up to 50 shares below the counter.
+        uses_lots = (low * (lots - _LOT_ROUNDING_SHARES) - _TURNOVER_ROUNDING_YUAN
+                     <= amount <= high * (lots + 99) + _TURNOVER_ROUNDING_YUAN)
     if uses_shares == uses_lots:
         raise ValueError("supplier cumulative volume unit cannot be verified")
     return int(raw if uses_shares else lots)

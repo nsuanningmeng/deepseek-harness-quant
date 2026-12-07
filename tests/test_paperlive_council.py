@@ -46,7 +46,7 @@ class CouncilTests(TestCase):
                        'evidence_refs': ['quote:600000.SH']}
         self.calls = []
 
-    def responder(self, proposals=None, reviews=None, mutation=None):
+    def responder(self, proposals=None, reviews=None, mutation=None, model='fixture-model'):
         proposals = [self.proposal] if proposals is None else proposals
         reviews = [self.review] if reviews is None else reviews
         def respond(system, data, **budget):
@@ -56,7 +56,7 @@ class CouncilTests(TestCase):
             if mutation:
                 mutation(out, data)
             return bind_json_response(system, data, out, binding=budget['binding'],
-                provider=self.cfg['ai']['provider'], model='fixture-model', max_tokens=budget['max_tokens'],
+                provider=self.cfg['ai']['provider'], model=model, max_tokens=budget['max_tokens'],
                 timeout=budget['timeout'], response_format=budget['response_format'])
         return respond
 
@@ -99,7 +99,7 @@ class CouncilTests(TestCase):
         def respond(system, data, **budget):
             original = underlying(system, data, **budget)
             stage = 'reviewer' if 'analysis' in data else 'analyst'
-            name = budget['response_format']['json_schema']['name']
+            name = 'paper_council_review' if stage == 'reviewer' else 'paper_council_analysis'
             value = {name: original.value} if stage in wrapped_roles else original.value
             if transform:
                 value = transform(value, stage, name)
@@ -157,7 +157,7 @@ class CouncilTests(TestCase):
                     for index, stage in enumerate(('analyst', 'reviewer')):
                         transport = plan['council'][stage]['transport']
                         response = self.relay_responses[index]
-                        name = self.calls[index][2]['response_format']['json_schema']['name']
+                        name = 'paper_council_review' if stage == 'reviewer' else 'paper_council_analysis'
                         self.assertEqual(transport['raw_response'], response.value)
                         self.assertEqual(transport['raw_content'], response.raw_content)
                         self.assertEqual(transport['receipt'], response.receipt)
@@ -324,20 +324,10 @@ class CouncilTests(TestCase):
         self.assertEqual(self.snapshot, original)
         self.assertEqual(len(self.calls), 1)
 
-    def test_provider_schema_only_constrains_business_output(self):
+    def test_provider_format_is_json_object_without_strict_schema(self):
         self.run_plan()
-        for index, (_, data, budget) in enumerate(self.calls):
-            response_format = budget['response_format']
-            self.assertEqual(response_format['type'], 'json_schema')
-            self.assertIs(response_format['json_schema']['strict'], True)
-            schema = response_format['json_schema']['schema']
-            props = schema['properties']
-            collection = 'proposals' if index == 0 else 'reviews'
-            self.assertEqual(set(props), {'summary', collection})
-            self.assertEqual(props[collection]['maxItems'], 3)
-            for node in (schema, props[collection]['items']):
-                self.assertIs(node['additionalProperties'], False)
-                self.assertEqual(set(node['required']), set(node['properties']))
+        for _, data, budget in self.calls:
+            self.assertEqual(budget['response_format'], {'type': 'json_object'})
 
     def test_unknown_and_legacy_echo_fields_fail_locally_without_correction(self):
         for stage in ('analyst', 'reviewer'):
@@ -368,6 +358,109 @@ class CouncilTests(TestCase):
             else: changed['council']['analyst']['summary'] = 'altered explanation'
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 validate_execution_plan(changed, self.cfg)
+
+    def test_text_field_format_retry_uses_fresh_bound_response(self):
+        self.format_retry_policy(1)
+        for stage, field, value in (('reviewer', 'reason', '长' * 601),
+                                    ('analyst', 'reason', ' '), ('analyst', 'summary', '长' * 1201),
+                                    ('reviewer', 'summary', None)):
+            with self.subTest(stage=stage, field=field):
+                self.calls.clear()
+                def first_bad(out, data):
+                    if len(self.calls) != (1 if stage == 'analyst' else 2):
+                        return
+                    row = out if field == 'summary' else out['reviews' if 'analysis' in data else 'proposals'][0]
+                    row[field] = value
+                plan = self.run_plan(mutation=first_bad)
+                self.assertEqual(len(self.calls), 3)
+                trace = plan['council']
+                retry, = trace['format_retries']
+                receipt = trace[stage]['transport']['receipt']['binding']
+                self.assertEqual(retry['diagnostics']['category'], 'invalid_text_field')
+                self.assertEqual(receipt['retry_of_request_id'], retry['failed_request_id'])
+                self.assertNotEqual(receipt['request_id'], retry['failed_request_id'])
+                self.assertTrue(validate_execution_plan(plan, self.cfg))
+                retry['diagnostics']['field'] = 'quantity'
+                with self.assertRaises(ValueError):
+                    validate_execution_plan(plan, self.cfg)
+
+    def run_review_overflow(self, invalid_routes):
+        self.format_retry_policy(1)
+        self.cfg['ai']['fallbacks'] = [{'model': 'backup1', 'apiKeyEnv': 'B1'},
+                                       {'model': 'backup2', 'apiKeyEnv': 'B2'}]
+        models = {'primary': 'fixture-model', 'fallback': 'backup1', 'fallback2': 'backup2'}
+        def request(system, data, route='primary', **budget):
+            reviews = [{**self.review, 'reason': '长' * 601}] if route in invalid_routes else [self.review]
+            respond = self.responder(reviews=reviews, model=models[route])
+            return respond(system, data, route=route, **budget)
+        return ReviewCouncil(self.cfg).run(self.snapshot, request, fallback_routes=['fallback', 'fallback2'])
+
+    def test_repeated_overlong_review_uses_configured_fallback(self):
+        plan = self.run_review_overflow({'primary'})
+        self.assertEqual([budget['route'] for _, _, budget in self.calls], ['primary'] * 3 + ['fallback'])
+        trace = plan['council']
+        self.assertEqual(trace['models'], {'analyst': 'fixture-model', 'reviewer': 'backup1'})
+        retry, = trace['fallbacks'][0]['abandoned_format_retries']
+        self.assertEqual(retry['retry_request_id'], trace['fallbacks'][0]['failed_request_id'])
+        self.assertEqual(trace['format_retries'], [])
+        self.assertTrue(validate_execution_plan(plan, self.cfg))
+
+    def test_overlong_review_exhausts_chain_with_original_field_error(self):
+        with self.assertRaisesRegex(CouncilError, '^角色输出的复核依据为空或超长$') as caught:
+            self.run_review_overflow({'primary', 'fallback', 'fallback2'})
+        self.assertEqual([budget['route'] for _, _, budget in self.calls],
+                         ['primary'] * 3 + ['fallback', 'fallback2'])
+        trace = caught.exception.council
+        self.assertEqual(trace['status'], 'failed')
+        self.assertEqual(trace['transport_error']['stage'], 'reviewer')
+        self.assertIsNone(trace['reviewer'])
+        self.assertEqual(trace['approved_proposal_ids'], [])
+        self.assertNotIn('长' * 601, json.dumps(trace, ensure_ascii=False))
+
+    def test_text_and_json_share_one_format_retry_across_roles(self):
+        self.format_retry_policy(1)
+        for syntax_first in (True, False):
+            with self.subTest(syntax_first=syntax_first):
+                attempts = []
+                def request(system, data, **budget):
+                    attempts.append(budget['binding'])
+                    if len(attempts) in (1, 3):
+                        if (len(attempts) == 1) == syntax_first:
+                            raise self.malformed_json_error()
+                        respond = self.responder(mutation=lambda out, data: out.update(summary=' '))
+                    else:
+                        respond = self.responder()
+                    return respond(system, data, **budget)
+                with self.assertRaises(CouncilError) as caught:
+                    ReviewCouncil(self.cfg).run(self.snapshot, request)
+                self.assertEqual(len(attempts), 3)
+                retry, = caught.exception.council['format_retries']
+                self.assertEqual(retry['stage'], 'analyst')
+                self.assertIsNone(caught.exception.council['reviewer'])
+
+    def test_reason_at_600_characters_needs_no_retry(self):
+        self.format_retry_policy(1)
+        reason = '据' * 600
+        plan = self.run_plan(proposals=[{**self.proposal, 'reason': reason}],
+                             reviews=[{**self.review, 'reason': reason}])
+        self.assertEqual(len(self.calls), 2)
+        for system, _, _ in self.calls:
+            self.assertIn('最多600字', system)
+        self.assertEqual(plan['orders'][0]['reason'], reason)
+        self.assertEqual(plan['council']['format_retries'], [])
+
+    def test_bad_receipt_with_overlong_text_never_retries_or_switches(self):
+        self.format_retry_policy(1)
+        respond = self.responder(proposals=[{**self.proposal, 'reason': '长' * 601}])
+        def corrupt(system, data, **budget):
+            response = respond(system, data, **budget)
+            response.receipt['raw_content_sha256'] = '0' * 64
+            return response
+        with self.assertRaisesRegex(CouncilError, '收据') as caught:
+            ReviewCouncil(self.cfg).run(self.snapshot, corrupt, fallback_available=True)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(caught.exception.council['format_retries'], [])
+        self.assertNotIn('fallbacks', caught.exception.council)
 
     def test_failed_business_response_is_not_written_into_trace(self):
         def invalid(out, data):

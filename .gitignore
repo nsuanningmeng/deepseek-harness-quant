@@ -1,4 +1,11 @@
-﻿# ---- 环境 ----
+﻿# data/ 仅保留程序、文档和仓库自带的演示 CSV。
+/data/**
+!/data/**/
+!/data/**/*.py
+!/data/**/*.md
+!/data/demo/demo_stock_basic.csv
+
+# ---- 环境 ----
 .venv/
 venv/
 __pycache__/
@@ -35,8 +42,7 @@ data/trash/
 # ---- 运行产物 ----
 logs/
 output/
-/report/*
-!/report/daily_signal.py
+report/
 deck/dashboard_*_20*.html
 deck/*.json
 
@@ -64,8 +70,98 @@ harness/home/profiles/node_modules/
 docs/上传GitHub.md
 docs/发布清单_v1.0.9.md
 
-# ---- Private PaperLive and research artifacts ----
+# 保留公开 fork 的额外排除及模板对应的现用路径。
+/report/*
 /config/paperlive.yaml
 /data/research/financials/
 /harness/home/storages/
 /docs/*交接*
+
+# 公开同步：私有配置、凭证、缓存及本机运行产物仅保存在本地。
+.venv/
+venv/
+__pycache__/
+node_modules/
+runtime/
+tools_renew/
+logs/
+log/
+output/
+outputs/
+report/
+reports/
+data/research/financials/
+docs/*交接*
+data/cache/
+data/factorpool/
+data/trash/
+backups/
+updates/
+deck/archive_old/
+deck/*_20??????_??????.html
+deck/*.json
+harness/home/sessions/
+harness/home/storages/
+harness/home/.anonymous-user-id
+harness/home/settings.yaml
+.credentials.yaml
+.credentials.yml
+.data-credentials.yaml
+.data-credentials.yml
+config/params.yaml
+config/paperlive.yaml
+config/autotrade*.yaml
+config/autotrade*.yml
+._*
+.DS_Store
+.ssh/
+.aws/
+.gnupg/
+.git-credentials
+.netrc
+.envrc
+.envrc.*
+id_rsa
+id_ed25519
+id_ecdsa
+.env
+.env.*
+*.env
+*.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.bak*
+*.db
+*.db-*
+*.db3
+*.duckdb
+*.mdb
+*.sqlite
+*.sqlite-*
+*.sqlite.*
+*.sqlitedb
+*.sqlite3
+*.sqlite3-*
+*.sqlite3.*
+*-wal
+*-shm
+*.wal
+*.parquet
+*.feather
+*.arrow
+*.xlsx
+*.pyc
+*.pyo
+*.log
+*.7z
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.gz
+*.pkl
+*.pickle
+*.npy
+*.npz

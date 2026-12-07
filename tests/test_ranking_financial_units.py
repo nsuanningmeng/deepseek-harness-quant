@@ -86,3 +86,4 @@ class RankingFinancialUnitTests(TestCase):
             self.assertEqual(output[code]['factors']['growth_rank'], .9,
                              'Both high extremes remain tied after the existing +/-300 scoring bound')
         self.assertEqual(output[codes[2]]['factors']['growth_rank'], .6)
+

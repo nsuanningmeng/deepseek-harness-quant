@@ -1,22 +1,35 @@
 mode: paper
-council:
-  enabled: false
-  config_file: config/paperlive_council.yaml
 activation:
-  enabled: false
+  enabled: true
   expected_initial_cash: 50000
   expected_universe_count: 300
   research_config: config/research.yaml
   pipeline_config: config/research_pipeline.yaml
   ai_verification_file: runtime/research/ai-verification.json
   ai_verification_max_age_seconds: 86400
-  ai_probe_retry_seconds: 3600
+  ai_probe_retry_seconds: 600
   ai_probe_max_tokens: 128
-  research_summary_steps: [signal, traffic_light, factor_pool]
+  research_summary_steps:
+  - signal
+  - traffic_light
+  - factor_pool
   research_summary_max_characters: 12000
-  waiting_stop_text: "等待数据验收后自动启动；用户指定50000元虚拟资金。\n"
-  required_products: [pitch_v2, opp_pool, beneish, sim_tracks, pitch_track, regime, traffic_light, signal, audit, factor_pool, pool_layers]
-runtime_dir: runtime/paperlive
+  waiting_stop_text: '等待数据验收后自动启动；用户指定50000元虚拟资金。
+
+    '
+  required_products:
+  - pitch_v2
+  - opp_pool
+  - beneish
+  - sim_tracks
+  - pitch_track
+  - regime
+  - traffic_light
+  - signal
+  - audit
+  - factor_pool
+  - pool_layers
+runtime_dir: runtime/paperlive-50000
 market:
   universe: hs300
   refresh_seconds: 10
@@ -34,10 +47,10 @@ market:
   closed_refresh_seconds: 300
   heartbeat_grace_seconds: 60
   close_observation_seconds: 300
-  provider: tushare
-  source_label: Tushare Pro 实时行情、成分与交易日历
+  provider: tencent_tushare
+  source_label: 腾讯实时盘口 + Tushare 官方成分、交易日历与涨跌停价
 broker:
-  initial_cash: 1000000
+  initial_cash: 50000
   commission_rate: 0.0003
   min_commission: 5
   stamp_tax_rate: 0.0005
@@ -45,26 +58,36 @@ broker:
   slippage_bps: 5
   max_book_fraction: 0.1
 risk:
-  max_symbol_weight: 0.15
-  max_total_weight: 0.75
-  max_order_notional: 150000
+  max_symbol_weight: 0.25
+  max_total_weight: 1.0
+  max_order_notional: 12500
   max_positions: 10
   max_daily_orders: 20
-  max_drawdown: 0.15
-  kill_switch_file: runtime/paperlive/STOP
+  max_drawdown: 0.2
+  kill_switch_file: runtime/paperlive-50000/STOP
 strategy:
   mode: ai
   ai_interval_seconds: 1800
-  max_plan_age_seconds: 90
+  max_plan_age_seconds: 330
   max_orders_per_plan: 3
   max_candidates: 40
 ai:
   provider: lemonapi
   settings_file: harness/home/settings.yaml
   credentials_file: harness/home/.credentials.yaml
-  max_tokens: 2000
-  timeout_seconds: 60
+  max_tokens: 32768
+  timeout_seconds: 240
   allowed_origin: https://new.lemonapi.site
+  fallbacks:
+  - model: deepseek-v4.1-flash
+    apiKeyEnv: LEMONAPI_FALLBACK_KEY
+    timeout_seconds: 90
+    primary_failure_threshold: 2
+    primary_cooldown_seconds: 1800
+  - model: glm-5.3
+    apiKeyEnv: LEMONAPI_API_KEY
+  primary_timeout_seconds: 150
+  primary_reasoning_effort: xhigh
 ui:
   label: 实时模拟盘
   history_limits:
@@ -131,3 +154,6 @@ tushare:
     token: https://tushare.pro/document/1?doc_id=39
     permission: https://tushare.pro/document/2?doc_id=290
     rt_k: https://tushare.pro/document/1?doc_id=372
+council:
+  enabled: true
+  config_file: config/paperlive_council.yaml

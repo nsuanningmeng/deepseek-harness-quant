@@ -1,7 +1,7 @@
 enabled: true
 research_config: config/research.yaml
 runtime_dir: runtime/research
-earliest_close_check: '17:00'
+earliest_close_check: '18:05'
 poll_seconds: 60
 retry_seconds: 300
 heartbeat_seconds: 15

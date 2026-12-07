@@ -169,6 +169,48 @@ class MarketTests(unittest.TestCase):
         self.assertEqual(feed.quotes(["600000.SH"]), {})
         self.assertIn("turnover", feed.status["quotes"]["errors"]["600000.SH"])
 
+    def _one_price(self, counter, turnover, price="78.62", symbol="002384.SZ"):
+        low = price
+        return parse_tencent_quote(symbol, payload(symbol, **{
+            "3": price, "4": "71.47", "5": price, "6": counter, "9": price, "10": "100",
+            "19": "0", "20": "0", "33": price, "34": low,
+            "35": f"{price}/{counter}/{turnover}", "36": counter, "47": "78.62", "48": "64.32",
+        }), NOW)
+
+    def test_one_price_board_accepts_rounded_lot_counter_within_tolerance(self):
+        # 2026-11-24 002384.SZ opened limit-up at 78.62; Tencent rounds the lot
+        # counter (192,938,573 shares shown as 1,929,386 lots), so on a one-price
+        # frame the true volume can sit up to 50 shares below counter*100.
+        shares = 1929386 * 100 - 49
+        turnover = (Decimal("78.62") * shares).quantize(Decimal("1"))
+        quote = self._one_price("1929386", str(turnover))
+        self.assertEqual(quote.volume, 192938600)
+        # Real close frame from the same day (72.19-78.62 range) still resolves to lots.
+        quote = parse_tencent_quote("002384.SZ", payload("002384.SZ", **{
+            "3": "72.70", "4": "71.47", "5": "78.62", "6": "1929386", "9": "72.70", "19": "72.71",
+            "33": "78.62", "34": "72.19", "35": "72.70/1929386/14657866365", "36": "1929386",
+            "47": "78.62", "48": "64.32"}), NOW)
+        self.assertEqual(quote.volume, 192938600)
+
+    def test_one_price_board_rejects_counter_beyond_tolerance(self):
+        for shares in (1929386 * 100 - 60, 1929386 * 100 + 120):
+            turnover = (Decimal("78.62") * shares).quantize(Decimal("1"))
+            with self.subTest(shares=shares), self.assertRaisesRegex(ValueError, "volume unit"):
+                self._one_price("1929386", str(turnover))
+
+    def test_tolerance_does_not_change_normal_range_or_share_counters(self):
+        # Wide intraday range: the unchanged strict lot bounds still apply.
+        for counter, turnover in (("1", "989"), ("1", "2030")):
+            with self.subTest(turnover=turnover), self.assertRaisesRegex(ValueError, "volume unit"):
+                parse_tencent_quote("600000.SH", payload(**{
+                    "6": counter, "35": f"10.10/{counter}/{turnover}", "36": counter}), NOW)
+        # A one-price share counter (STAR style) still resolves as shares, not lots.
+        quote = parse_tencent_quote("688256.SH", payload("688256.SH", **{
+            "3": "1000.00", "4": "1000.00", "5": "1000.00", "6": "7333629", "9": "1000.00",
+            "19": "0", "20": "0", "33": "1000.00", "34": "1000.00",
+            "35": "1000.00/7333629/7333629000", "36": "7333629", "47": "", "48": ""}), NOW)
+        self.assertEqual(quote.volume, 7333629)
+
     def test_missing_limits_and_empty_book_are_never_derived(self):
         quote = parse_tencent_quote("600000.SH", payload(**{"47": "", "48": "0", "9": "0", "10": "0"}), NOW)
         self.assertIsNone(quote.limit_up)

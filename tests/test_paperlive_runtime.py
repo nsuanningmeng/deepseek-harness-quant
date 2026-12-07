@@ -387,43 +387,98 @@ class PaperRuntimeTests(TestCase):
                 self._run_fake(ledger, feed, planner)
                 self.assertEqual(ledger.cancel_reasons, [expected])
 
-    def test_quote_gap_keeps_orders_but_blocks_matching_until_gate_recovers(self):
+    def _open_runner_fixtures(self):
         ledger, feed, planner = self._runner_fixtures()
         feed.universe = lambda: {SECURITY.symbol: SECURITY}
         feed.session = lambda now: {'open': True, 'calendar_verified': True,
                                    'date': now.date().isoformat(), 'next_open': None}
-        blocked = {'enabled': True, 'armed': True, 'ready': False, 'status': 'waiting_data',
-                   'checks': [{'id': key, 'ok': key != 'quotes'} for key in runtime.ACTIVATION_CHECK_IDS]}
-        ready = {**deepcopy(blocked), 'ready': True, 'status': 'active'}
-        for row in ready['checks']: row['ok'] = True
-        gate = SimpleNamespace(evaluate=Mock(side_effect=[blocked, blocked, ready]),
+        return ledger, feed, planner
+
+    def _activation(self, *failed):
+        return {'enabled': True, 'armed': True, 'ready': not failed,
+                'status': 'waiting_data' if failed else 'active',
+                'checks': [{'id': key, 'ok': key not in failed} for key in runtime.ACTIVATION_CHECK_IDS]}
+
+    def _run_polls(self, fixtures, polls, sleeps=None):
+        gate = SimpleNamespace(evaluate=Mock(side_effect=polls),
                                reserve_ai_probe=lambda *args: None)
         with patch.object(runtime, 'ActivationGate', return_value=gate):
-            _, writes = self._run_fake(ledger, feed, planner, once=False,
-                                       sleeps=[None, None, StopTestLoop()], start=START)
+            _, writes = self._run_fake(*fixtures, once=False, start=START,
+                                       sleeps=sleeps or [None] * (len(polls) - 1) + [StopTestLoop()])
+        return writes
+
+    def test_quote_gap_keeps_orders_but_blocks_matching_until_gate_recovers(self):
+        fixtures = self._open_runner_fixtures()
+        ledger = fixtures[0]
+        blocked, ready = self._activation('quotes'), self._activation()
+        writes = self._run_polls(fixtures, [ready, blocked, blocked, ready])
         self.assertEqual(ledger.cancel_calls, [])
-        self.assertEqual(len(ledger.match_calls), 1)
-        self.assertEqual([s['market']['execution_hold']['active'] for s in writes], [True, True, False])
-        self.assertEqual(writes[0]['market']['execution_hold']['order_ids'], ['fixture-order'])
+        self.assertEqual(len(ledger.match_calls), 2)
+        self.assertEqual([s['market']['execution_hold']['active'] for s in writes], [False, True, True, False])
+        self.assertEqual(writes[1]['market']['execution_hold']['order_ids'], ['fixture-order'])
         events = [json.loads(line) for line in (self.root/'events.jsonl').read_text().splitlines()]
         self.assertEqual(sum(e['event'] == 'orders_waiting_for_quotes' for e in events), 1)
         self.assertEqual(sum(e['event'] == 'order_quote_wait_ended' for e in events), 1)
 
+    def test_third_consecutive_data_gap_cancels_buy_without_matching(self):
+        fixtures = self._open_runner_fixtures()
+        ledger = fixtures[0]
+        polls = [self._activation(*failed) for failed in ((), ('minute',), ('executable',), ('quotes',), ('minute',))]
+        writes = self._run_polls(fixtures, polls)
+        self.assertEqual([s['market']['execution_hold']['active'] for s in writes], [False, True, True, False, False])
+        self.assertEqual(writes[1]['market']['execution_hold']['order_ids'], ['fixture-order'])
+        self.assertEqual(ledger.cancel_reasons, ['activation_not_ready'])
+        self.assertEqual(len(ledger.match_calls), 1)
+
+    def test_ready_poll_resets_minute_grace_and_resumes_matching(self):
+        fixtures = self._open_runner_fixtures()
+        ledger = fixtures[0]
+        blocked, ready = self._activation('minute', 'quotes'), self._activation()
+        writes = self._run_polls(fixtures, [ready, blocked, blocked, ready, blocked, blocked, ready])
+        self.assertEqual([s['market']['execution_hold']['active'] for s in writes],
+                         [False, True, True, False, True, True, False])
+        self.assertEqual([s['market']['buy_ready'] for s in writes], [True, False, False, True, False, False, True])
+        self.assertEqual(ledger.cancel_calls, [])
+        self.assertEqual(len(ledger.match_calls), 3)
+
+    def test_restart_during_minute_gap_does_not_renew_grace(self):
+        fixtures = self._open_runner_fixtures()
+        blocked = self._activation('minute')
+        first = self._run_polls(fixtures, [self._activation(), blocked])
+        self.assertTrue(first[-1]['market']['execution_hold']['active'])
+        self.assertEqual(fixtures[0].cancel_calls, [])
+        restarted = self._run_polls(fixtures, [blocked])
+        self.assertFalse(restarted[0]['market']['execution_hold']['active'])
+        self.assertEqual(fixtures[0].cancel_reasons, ['activation_not_ready'])
+        self.assertEqual(len(fixtures[0].match_calls), 1)
+
     def test_quote_wait_does_not_retain_orders_after_other_gate_or_user_stop(self):
-        for reason in ('research_products', 'account', 'ai', 'pipeline', 'universe', 'paper', 'calendar', 'minute', 'manual_stop', 'removed'):
+        for reason in ('research_products', 'account', 'ai', 'pipeline', 'universe', 'paper', 'calendar', 'session',
+                       'manual_stop', 'manual_override', 'paused', 'removed', 'feed_error'):
             with self.subTest(reason=reason):
-                ledger, feed, planner = self._runner_fixtures()
-                feed.universe = lambda: {SECURITY.symbol: SECURITY} if reason != 'removed' else {}
-                feed.session = lambda now: {'open': True, 'calendar_verified': True,
-                                           'date': now.date().isoformat(), 'next_open': None}
-                checks = [{'id': key, 'ok': key not in ('quotes', reason)} for key in runtime.ACTIVATION_CHECK_IDS]
-                blocked = {'enabled': True, 'armed': True, 'ready': False, 'checks': checks}
-                gate = SimpleNamespace(evaluate=lambda *args: blocked, reserve_ai_probe=lambda *args: None)
+                fixtures = self._open_runner_fixtures()
+                ledger, feed, _ = fixtures
                 stop = Path(self.cfg['risk']['kill_switch_file'])
-                if reason == 'manual_stop': stop.write_text('Synthetic user stop')
-                else: stop.unlink(missing_ok=True)
-                with patch.object(runtime, 'ActivationGate', return_value=gate):
-                    self._run_fake(ledger, feed, planner, start=START)
+                stop.unlink(missing_ok=True)
+                eligible = feed.universe()
+                if reason in ('removed', 'feed_error'):
+                    feed.universe = Mock(side_effect=[eligible, eligible, {} if reason == 'removed' else OSError()])
+                blocked = self._activation('minute', reason)
+                if reason == 'manual_override':
+                    blocked['manual_override'] = True
+                if reason == 'paused':
+                    blocked['status'] = 'paused'
+                sleeps = 0
+                def wait(delay):
+                    nonlocal sleeps
+                    sleeps += 1
+                    if reason == 'manual_stop' and sleeps == 2:
+                        stop.write_text('Synthetic user stop')
+                    if sleeps == 3:
+                        raise StopTestLoop()
+                writes = self._run_polls(fixtures, [self._activation(), self._activation('minute'), blocked], sleeps=wait)
+                self.assertTrue(writes[1]['market']['execution_hold']['active'])
+                self.assertEqual(writes[2]['market']['execution_hold']['order_ids'], [])
                 expected = ('kill_switch_active' if reason == 'manual_stop' else
                             'instrument_not_eligible' if reason == 'removed' else 'activation_not_ready')
                 self.assertEqual(ledger.cancel_reasons, [expected])
@@ -433,15 +488,15 @@ class PaperRuntimeTests(TestCase):
                       'checks': [{'id': key, 'ok': key != 'quotes'} for key in runtime.ACTIVATION_CHECK_IDS]}
         session = {'open': True, 'calendar_verified': True}
         feed = {'universe': {'cache_stale': False}}
-        self.assertTrue(runtime._quote_readiness_hold(activation, session, feed))
+        self.assertEqual(runtime._transient_readiness_failures(activation, session, feed), {'quotes'})
         duplicated = deepcopy(activation['checks']); duplicated[0] = deepcopy(duplicated[1])
         for change in ({'armed': False}, {'manual_override': True}, {'checks': []},
                        {'checks': activation['checks'][1:]}, {'checks': duplicated},
                        {'checks': [{'id': 'quotes', 'ok': None}]}):
-            self.assertFalse(runtime._quote_readiness_hold({**activation, **change}, session, feed))
-        self.assertFalse(runtime._quote_readiness_hold(activation, {**session, 'open': False}, feed))
-        self.assertFalse(runtime._quote_readiness_hold(activation, {**session, 'calendar_verified': False}, feed))
-        self.assertFalse(runtime._quote_readiness_hold(activation, session, {'universe': {'cache_stale': True}}))
+            self.assertFalse(runtime._transient_readiness_failures({**activation, **change}, session, feed))
+        self.assertFalse(runtime._transient_readiness_failures(activation, {**session, 'open': False}, feed))
+        self.assertFalse(runtime._transient_readiness_failures(activation, {**session, 'calendar_verified': False}, feed))
+        self.assertFalse(runtime._transient_readiness_failures(activation, session, {'universe': {'cache_stale': True}}))
 
     def test_runner_end_session_contention_is_reported_without_exiting(self):
         ledger, feed, planner = self._runner_fixtures(end_errors=100, pending=False)

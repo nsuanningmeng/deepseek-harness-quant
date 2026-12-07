@@ -1,6 +1,6 @@
 """A single quote loop, independent JSON-only AI planning, and a paper ledger."""
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from dataclasses import asdict
@@ -17,6 +17,66 @@ from .planner import AiPlanner
 from .activation import ActivationGate, public_activation, verify_ai_connection, ACTIVATION_CHECK_IDS
 
 SHANGHAI = ZoneInfo('Asia/Shanghai')
+TRANSIENT_CANCEL_POLLS = 3
+
+
+def _research_timing(calendar, session, now, close_time):
+    source, dates = calendar.get('source'), calendar.get('dates', {})
+    research = session.get('research_target_date')
+    facts = {'source': source, 'research_date': research, 'latest_closed_trading_date': None,
+             'lag_trading_days': None}
+    today = now.date().isoformat()
+    if (source != 'tushare:trade_cal' or session.get('calendar_verified') is not True
+            or session.get('date') != today or type(dates.get(today)) is not bool):
+        return facts
+    completed = [day for day, opened in dates.items() if opened is True and
+                 (day < today or day == today and now.strftime('%H:%M') >= close_time)]
+    if not completed:
+        return facts
+    latest = max(completed)
+
+    def covered(start, end):
+        count = sum(type(opened) is bool for day, opened in dates.items() if start <= day <= end)
+        return count == (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
+
+    if covered(latest, today):
+        facts['latest_closed_trading_date'] = latest
+        if dates.get(research) is True and research <= latest and covered(research, latest):
+            facts['lag_trading_days'] = sum(research < day <= latest for day in completed)
+    return facts
+
+
+def _review_cooldown(directory, now, interval):
+    """Read recent completed council rounds. An approval breaks a same-side reject streak."""
+    decisions = {}
+    rounds = 0
+    for path in sorted(directory.glob('[0-9]*.json'), reverse=True):
+        try:
+            plan = json.loads(path.read_text(encoding='utf-8'))
+            trace = plan['council']
+            when = datetime.fromisoformat(plan['asof'])
+            if (when > now or trace.get('verification_only') or
+                    trace.get('status') not in ('approved', 'hold', 'review_rejected')):
+                continue
+            proposals = {p['proposal_id']: (p['symbol'], p['side']) for p in trace['analyst']['proposals']}
+            reviews = [(proposals[r['proposal_id']], r['decision']) for r in trace['reviewer']['reviews']]
+        except (OSError, ValueError, KeyError, AttributeError, TypeError):
+            continue
+        for key, decision in reviews:
+            history = decisions.setdefault(key, [])
+            if len(history) < 2:
+                history.append((decision, when))
+        rounds += 1
+        if rounds >= 8:
+            break
+    cooldown = []
+    for (symbol, side), history in sorted(decisions.items()):
+        if len(history) == 2 and all(decision == 'reject' for decision, _ in history):
+            until = history[0][1] + timedelta(seconds=2 * interval)
+            if now < until:
+                cooldown.append({'symbol': symbol, 'side': side, 'until': until.isoformat(),
+                                 'rejected_asof': [when.isoformat() for _, when in reversed(history)]})
+    return cooldown
 
 
 def _market_expected_open(market, session, now):
@@ -69,24 +129,34 @@ def _failure_kind(detail):
     return 'unavailable'
 
 
-def _quote_readiness_hold(activation, session, feed_status):
-    """Keep resting orders during an isolated quote gap; never permit matching.
-
-    All non-quote gates must still pass. This only changes cancellation into
-    waiting, not the data required to submit a plan or execute an order.
-    """
+def _transient_readiness_failures(activation, session, feed_status):
+    """Identify isolated data gaps only after every safety gate has passed."""
     if (activation.get('enabled') is not True or activation.get('armed') is not True
-            or activation.get('manual_override') or activation.get('ready') is not False
+            or activation.get('manual_override') or activation.get('status') == 'paused'
+            or activation.get('ready') is not False
             or session.get('open') is not True or session.get('calendar_verified') is not True
-            or feed_status.get('universe', {}).get('cache_stale', True)):
-        return False
+            or feed_status.get('universe', {}).get('cache_stale') is not False):
+        return set()
     checks = activation.get('checks') or []
-    if (len(checks) != len(ACTIVATION_CHECK_IDS)
-            or any(not isinstance(row, dict) or type(row.get('ok')) is not bool for row in checks)
+    if (not isinstance(checks, list) or len(checks) != len(ACTIVATION_CHECK_IDS)
+            or any(not isinstance(row, dict) or not isinstance(row.get('id'), str)
+                   or type(row.get('ok')) is not bool for row in checks)
             or {row.get('id') for row in checks} != set(ACTIVATION_CHECK_IDS)):
-        return False
+        return set()
     failed = {row.get('id') for row in checks if not row['ok']}
-    return bool(failed) and failed <= {'quotes', 'executable'}
+    return failed if failed <= {'minute', 'quotes', 'executable'} else set()
+
+
+def _open_orders_to_guard(ledger, snapshot, eligible, buys_blocked):
+    orders = snapshot.get('orders', [])
+    exposed = snapshot.get('exposure_symbols', [])
+    if (exposed and snapshot.get('history_totals', {}).get('orders', 0) > len(orders)
+            and (buys_blocked or any(symbol not in eligible for symbol in exposed))):
+        # UI history may hide an older open order behind newer rejected ones.
+        with ledger._connection() as con:
+            return con.execute("SELECT order_id, side, symbol FROM orders WHERE status IN ('OPEN','PARTIALLY_FILLED') "
+                               "ORDER BY created_at DESC, order_id DESC").fetchall()
+    return [order for order in orders if order['status'] in {'OPEN', 'PARTIALLY_FILLED'}]
 
 
 def _write_now(operation, *args, **kwargs):
@@ -141,6 +211,59 @@ def _remember_council(ai, trace):
         policy['latest_trace'] = deepcopy(trace)
         policy['latest_trace_current_config'] = trace.get('config_fingerprint') == policy.get('config_fingerprint')
         ai['council'] = policy
+
+
+def _failed_plan(exc, plan, now):
+    """Keep local failure facts and completed decisions, never relay exception text."""
+    from .council import CouncilError
+    plan_trace = plan.get('council') if isinstance(plan, dict) else None
+    trace = deepcopy(getattr(exc, 'council', None) or plan_trace or {})
+    diagnostics = trace.get('transport_error') or getattr(exc, 'transport_diagnostics', {})
+    stage = 'execution' if plan is not None else 'planner'
+    if trace and plan is None:
+        stage = 'reviewer' if trace.get('analyst') else 'analyst'
+    skipped = trace.get('retry_skipped_reason')
+    category = diagnostics.get('category')
+    if skipped in ('budget_exhausted', 'configuration_changed'):
+        category = 'timeout' if skipped == 'budget_exhausted' else 'configuration_changed'
+    elif category not in ('timeout', 'network_error', 'http_error', 'transport_failure', 'unexpected_origin',
+                        'provider_stream_error', 'response_too_large', 'completion_truncated',
+                        'unexpected_tool_call', 'completion_filtered', 'empty_completion', 'missing_text_content',
+                        'incomplete_json_fence', 'json_object_required', 'invalid_json', 'invalid_encoding',
+                        'invalid_response_structure', 'invalid_text_field'):
+        cause = exc.__context__ if isinstance(exc, CouncilError) and exc.__context__ else exc
+        if isinstance(cause, TimeoutError) or str(cause) in ('角色分析超过调用有效预算', '双角色分析超过计划有效预算'):
+            category = 'timeout'
+        elif isinstance(cause, OSError):
+            category = 'io_error'
+        elif isinstance(cause, ValueError):
+            category = 'validation_failed'
+        else:
+            category = 'plan_failed'
+    detail = f'{stage}: {category}'
+    status = diagnostics.get('http_status')
+    if category == 'http_error' and type(status) is int and 100 <= status <= 599:
+        detail += f' (HTTP {status})'
+    field = diagnostics.get('field')
+    if category == 'invalid_text_field' and field in ('提案依据', '复核依据', '摘要'):
+        detail += f' ({field})'
+
+    record = {'asof': now.isoformat(), 'orders': [], 'execution': 'not_executed',
+              'error': detail, 'execution_error': detail}
+    if trace:
+        # A failed plan cannot be executed. Retain the receipt and structured
+        # decisions without copying arbitrary model prose or its raw duplicate.
+        for name, rows in (('analyst', 'proposals'), ('reviewer', 'reviews')):
+            role = trace.get(name)
+            if isinstance(role, dict):
+                role.pop('summary', None)
+                transport = role.get('transport', {})
+                role['transport'] = {'receipt': transport.get('receipt')}
+                for row in role.get(rows, []):
+                    row.pop('reason', None)
+        trace.update(error=detail, execution_error=detail, execution_status='not_executed')
+        record['council'] = trace
+    return record
 
 
 def public_state(cfg, raw, snapshot, now=None):
@@ -302,6 +425,9 @@ def run(cfg=None, once=False):
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='paper-ai')
     last_issue = None
     held_order_ids = []
+    # A restarted runner cannot establish how long existing orders were blocked.
+    # Only observing a ready poll in this process opens a new grace period.
+    unready_polls = TRANSIENT_CANCEL_POLLS
     was_expected_open = False
     try:
         _runner_event(root, 'runner_started', datetime.now(SHANGHAI), provider=cfg['market']['provider'])
@@ -360,30 +486,38 @@ def run(cfg=None, once=False):
                              and activation.get('ready') is True)
                 session['buy_ready'] = buy_ready
                 session['research_target_date'] = activation.get('target_date')
-                quote_hold = (error is None and not paused
-                              and _quote_readiness_hold(activation, session, feed.status))
+                data_gaps = (_transient_readiness_failures(activation, session, feed.status)
+                             if error is None and not paused else set())
+                if data_gaps:
+                    unready_polls = min(unready_polls + 1, TRANSIENT_CANCEL_POLLS)
+                else:
+                    unready_polls = 0 if buy_ready and not paused else TRANSIENT_CANCEL_POLLS
+                hold_orders = bool(data_gaps) and unready_polls < TRANSIENT_CANCEL_POLLS
+                # A feed error can itself invalidate the calendar or session gate.
+                guard_buys = error is None or activation.get('enabled') is True
                 current_held_ids = []
-                for order in before.get('orders', []):
-                    if order['status'] not in {'OPEN', 'PARTIALLY_FILLED'}:
-                        continue
-                    if paused or (error is None and order['side'] == 'BUY'
-                                  and ((not buy_ready and not quote_hold) or order['symbol'] not in eligible)):
+                for order in _open_orders_to_guard(ledger, before, eligible, paused or not buy_ready):
+                    if paused or (guard_buys and order['side'] == 'BUY'
+                                  and ((not buy_ready and not hold_orders) or order['symbol'] not in eligible)):
                         reason = ('kill_switch_active' if paused else
-                                  'activation_not_ready' if not buy_ready and not quote_hold else 'instrument_not_eligible')
+                                  'activation_not_ready' if not buy_ready and not hold_orders else 'instrument_not_eligible')
                         _write_now(ledger.cancel, order['order_id'], reason=reason)
-                    elif quote_hold:
+                    elif hold_orders:
                         current_held_ids.append(order['order_id'])
-                session['execution_hold'] = {'active': quote_hold, 'reason': 'quote_readiness_unavailable' if quote_hold else None,
+                gap_reason = 'minute_readiness_unavailable' if 'minute' in data_gaps else 'quote_readiness_unavailable'
+                session['execution_hold'] = {'active': hold_orders, 'reason': gap_reason if hold_orders else None,
                                              'order_ids': current_held_ids}
                 if current_held_ids != held_order_ids:
                     _runner_event(root, 'orders_waiting_for_quotes' if current_held_ids else 'order_quote_wait_ended',
                                   datetime.now(SHANGHAI), order_ids=current_held_ids,
-                                  previous_order_ids=held_order_ids, matching_ready=buy_ready and not paused)
+                                  previous_order_ids=held_order_ids, matching_ready=buy_ready and not paused,
+                                  failed_data_checks=sorted(data_gaps))
                     held_order_ids = current_held_ids
-                if error is None and not paused and not quote_hold:
+                if error is None and not paused and not data_gaps:
                     _write_now(ledger.match, quotes, instruments, session_open=bool(session.get('open')) and not paused)
             except Exception as exc:
                 error = '模拟委托或撮合已阻断：' + str(exc)[:180]
+                unready_polls = TRANSIENT_CANCEL_POLLS
                 issue = ('ledger', _failure_kind(exc))
                 write_blocked = True
                 session['open'] = False
@@ -459,14 +593,10 @@ def run(cfg=None, once=False):
                                  'rejected': ai.get('rejected', []) if ai.get('last_error') is None else [],
                                  'execution_error': ai.get('last_error'), 'processed_at': now.isoformat()})
                 except Exception as exc:
-                    trace = getattr(exc, 'council', None) or (plan or {}).get('council')
-                    if isinstance(trace, dict):
-                        trace = {**trace, 'execution_status': 'not_executed', 'execution_error': str(exc)[:250]}
-                        _remember_council(ai, trace)
-                        atomic_json(root / 'plans' / ('failed-' + now.isoformat().replace(':', '-') + '.json'),
-                                    {'asof': now.isoformat(), 'council': trace, 'orders': [],
-                                     'execution': 'not_executed', 'execution_error': str(exc)[:250]})
-                    ai.update({'last_error': str(exc)[:250], 'phase': 'AI计划失败，等待重试'})
+                    failed = _failed_plan(exc, plan, now)
+                    _remember_council(ai, failed.get('council'))
+                    atomic_json(root / 'plans' / ('failed-' + now.isoformat().replace(':', '-') + '.json'), failed)
+                    ai.update({'last_error': failed['error'], 'phase': 'AI计划失败，等待重试'})
                 future = None
             if not session.get('open'):
                 ai.update({'phase': '等待行情恢复' if error else '休市等待',
@@ -483,7 +613,11 @@ def run(cfg=None, once=False):
                     candidates = ({symbol: value for symbol, value in eligible.items()
                                    if symbol in activation.get('tradable_symbols', [])}
                                   if activation.get('enabled') else dict(eligible))
-                    future = pool.submit(planner.propose, snapshot, dict(quotes), candidates, dict(session), now)
+                    ai_session = {**session, 'research_timing': _research_timing(
+                        calendar, session, now, cfg['market']['close_time']),
+                        'review_cooldown': _review_cooldown(root / 'plans', now, ai['interval_seconds'])}
+                    future = pool.submit(planner.propose, snapshot, dict(quotes), candidates, ai_session, now,
+                                         all_instruments=dict(instruments))
             elif ai['enabled'] and ai.get('configured'):
                 # A temporary data gate must not leave an obsolete waiting
                 # label after recovery or trigger a second plan before due.

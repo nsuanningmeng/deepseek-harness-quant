@@ -190,14 +190,14 @@ class CouncilRuntimeTests(TestCase):
         self.assertEqual(self.plan['accepted'], [])
         self.assertEqual(D(snapshot['account']['cash']), D(50000))
 
-    def test_pending_order_survives_quote_gap_then_fills_only_after_recovery(self):
+    def _assert_order_fills_after_gap(self, check_id):
         observed = []
         def evaluate(before, *args):
             gap = len(self.states) == 2
             observed.append(deepcopy(before))
             return {'enabled': True, 'armed': True, 'ready': not gap,
                     'tradable_symbols': [self.security.symbol],
-                    'checks': [{'id': key, 'ok': not (gap and key == 'quotes')}
+                    'checks': [{'id': key, 'ok': not (gap and key == check_id)}
                                for key in runtime.ACTIVATION_CHECK_IDS]}
         snapshot = self._run(iterations=5, gate_evaluate=evaluate)
         self.assertTrue(self.states[2]['market']['execution_hold']['active'])
@@ -210,7 +210,39 @@ class CouncilRuntimeTests(TestCase):
         self.assertEqual(snapshot['orders'][0]['status'], 'FILLED')
         self.assertEqual(len(snapshot['fills']), 1)
         self.assertEqual(snapshot['positions'][0]['available'], 0)
-        self.assertEqual(len(self.calls), 2, 'Quote recovery must not generate another AI round')
+        self.assertEqual(len(self.calls), 2, 'Data recovery must not generate another AI round')
+
+    def test_pending_order_survives_quote_gap_then_fills_only_after_recovery(self):
+        self._assert_order_fills_after_gap('quotes')
+
+    def test_pending_order_survives_minute_gap_then_fills_only_after_recovery(self):
+        self._assert_order_fills_after_gap('minute')
+
+    def test_minute_timeout_cancels_open_buy_hidden_by_ui_history_limit(self):
+        self.cfg['ui']['history_limits']['orders'] = 1
+        def evaluate(before, *args):
+            poll = len(self.states)
+            if poll == 2:
+                ledger = Ledger(self.cfg, existing_only=True)
+                rejected = ledger.submit('BUY', self.security.symbol, 0, '10', self.security,
+                                         SyntheticClock.value, True, 'newer-rejected')
+                self.assertEqual(rejected['status'], 'REJECTED')
+            if poll >= 3:
+                self.assertEqual([row['order_id'] for row in before['orders']], ['newer-rejected'])
+            return {'enabled': True, 'armed': True, 'ready': poll < 2,
+                    'tradable_symbols': [self.security.symbol],
+                    'checks': [{'id': key, 'ok': poll < 2 or key != 'minute'} for key in runtime.ACTIVATION_CHECK_IDS]}
+        self._run(iterations=5, gate_evaluate=evaluate)
+        buy_id = self.plan['accepted'][0]['order_id']
+        self.assertEqual(self.states[3]['market']['execution_hold']['order_ids'], [buy_id])
+        self.assertFalse(self.state['market']['execution_hold']['active'])
+        self.assertEqual(self.snapshot['fills'], [])
+        self.assertEqual(D(self.snapshot['account']['frozen_cash']), 0)
+        self.cfg['ui']['history_limits']['orders'] = 2
+        with patch('paperlive.ledger._now', return_value=SyntheticClock.value):
+            orders = Ledger(self.cfg, existing_only=True).snapshot(now=SyntheticClock.value)['orders']
+        cancelled = next(order for order in orders if order['order_id'] == buy_id)
+        self.assertEqual((cancelled['status'], cancelled['reason']), ('CANCELLED', 'activation_not_ready'))
 
     def test_quote_gap_when_ai_returns_still_blocks_new_submission(self):
         def evaluate(*args):
@@ -271,8 +303,43 @@ class CouncilRuntimeTests(TestCase):
         self.assertEqual(self.plan['council']['status'], 'failed')
         self.assertIsNotNone(self.plan['council']['analyst'])
         self.assertIsNone(self.plan['council']['reviewer'])
+        self.assertEqual(self.plan['error'], 'reviewer: timeout')
         self.assertEqual(self.state['ai']['phase'], 'AI计划失败，等待重试')
         self.assertTrue(self.state['ai']['last_error'])
+
+    def test_failed_file_and_state_show_stage_and_cause_without_relay_text(self):
+        from paperlive.planner import AiRequestError
+        marker = 'private-fixture-value'
+        self.proposal['reason'] = marker
+        def fail(system, data, **kwargs):
+            if 'analysis' in data:
+                raise AiRequestError('http_error', {'http_status': 503})
+            return self._response(system, data, **kwargs)
+        self._run(responder=fail)
+        self._assert_no_execution()
+        self.assertEqual(self.plan['error'], 'reviewer: http_error (HTTP 503)')
+        self.assertEqual(self.plan['council']['error'], self.plan['error'])
+        self.assertEqual(self.state['ai']['last_error'], self.plan['error'])
+        self.assertNotIn(marker, json.dumps([self.plan, self.state]))
+
+    def test_failure_before_council_saves_sanitized_failed_file(self):
+        marker = 'private-fixture-value'
+        with patch.object(self.planner, 'propose', side_effect=ValueError(marker)):
+            snapshot = self._run()
+        self.assertEqual(self.plan['error'], 'planner: validation_failed')
+        self.assertEqual(self.state['ai']['last_error'], self.plan['error'])
+        self.assertEqual(len(list((self.root / 'account' / 'plans').glob('failed-*.json'))), 1)
+        self.assertNotIn(marker, json.dumps([self.state, self.plan]))
+        self.assertEqual(snapshot['orders'], [])
+
+    def test_skipped_retry_logs_terminal_cause_and_preserves_attempt_diagnostics(self):
+        from paperlive.council import CouncilError
+        for reason, expected in [('budget_exhausted', 'timeout'), ('configuration_changed', 'configuration_changed')]:
+            trace = {'retry_skipped_reason': reason, 'transport_error': {'category': 'invalid_json'}}
+            with self.subTest(reason=reason):
+                record = runtime._failed_plan(CouncilError('private-fixture-value', trace), None, START)
+                self.assertEqual(record['error'], 'analyst: ' + expected)
+                self.assertEqual(record['council']['transport_error']['category'], 'invalid_json')
 
     def test_public_risk_effective_requires_current_runner_binding(self):
         snapshot = self._run()

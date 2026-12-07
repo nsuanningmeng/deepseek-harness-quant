@@ -98,6 +98,8 @@ def verify_ai_connection(cfg, planner, fingerprint):
     if cfg.get('council', {}).get('enabled'):
         if not isinstance(verification, dict):
             raise ValueError('双角色真实验证尚未完成')
+        if isinstance(verification.get('answered_models'), dict):
+            result['answered_models'] = verification['answered_models']
         result.update(council_verified=verification.get('council_verified') is True,
                       council_fingerprint=verification.get('council_fingerprint'),
                       council_roles=_council_role_ids(verification.get('roles')))

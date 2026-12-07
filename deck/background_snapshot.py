@@ -57,3 +57,4 @@ class BackgroundSnapshot:
         with self._lock:
             self._version = None
             self._failed_version = None
+
