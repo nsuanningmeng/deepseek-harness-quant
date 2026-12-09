@@ -23,18 +23,22 @@
   python factors/opportunities/scan.py --pitch        # 输出 Pitch 候选（三重过滤）
 """
 import argparse
+import hashlib
 import json
+import os
 import sqlite3
 import sys
 import time
 import warnings
 from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 warnings.filterwarnings("ignore")
 
 BASE = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(BASE))
+from autotrade.locking import ProcessLock
 from factors.research_context import json_safe
 
 import numpy as np
@@ -1648,7 +1652,33 @@ def winrate_approx(otype: str) -> float:
 
 # ==================== 主流程 ====================
 
-def scan(types: list = None, date: str = None, pitch_only: bool = False) -> dict:
+def _save_pool(result, *, pipeline_receipt=None, verified_sha256=None):
+    """Only the exact serialized result of this scan can confirm an existing pool."""
+    payload = json.dumps(json_safe(result), ensure_ascii=False, indent=1, allow_nan=False).encode("utf-8")
+    digest = hashlib.sha256(payload).hexdigest()
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    previous = max(OUT.parent.glob("opp_pool_*.json"), key=lambda p: p.stat().st_mtime_ns, default=None)
+    reused = (previous is not None and (pipeline_receipt is None or verified_sha256 == digest)
+              and previous.read_bytes() == payload)
+    path = previous if reused else OUT
+    if not reused:
+        temporary = NamedTemporaryFile(dir=OUT.parent, suffix=".tmp", delete=False)
+        try:
+            with temporary:
+                temporary.write(payload)
+            with ProcessLock(OUT.parent / ".opp_pool.publish.lock"):
+                if pipeline_receipt is not None and os.path.lexists(path):
+                    raise FileExistsError("机会池时间戳文件已存在：" + path.name)
+                os.replace(temporary.name, path)
+        finally:
+            Path(temporary.name).unlink(missing_ok=True)
+    if pipeline_receipt is not None:
+        receipt = {"path": str(path.relative_to(BASE)), "sha256": digest, "reused": reused}
+        Path(pipeline_receipt).write_text(json.dumps(receipt), encoding="utf-8")
+
+
+def scan(types: list = None, date: str = None, pitch_only: bool = False, *,
+         pipeline_receipt=None, verified_sha256=None) -> dict:
     # ★2026-08-10 修复：默认 date 用 bars.db 最近交易日（避免周末/节假日用当天日期
     #   导致 date 字段虚标未来；数据实际基于最近交易日）
     if date is None:
@@ -2333,26 +2363,7 @@ def scan(types: list = None, date: str = None, pitch_only: bool = False) -> dict
         "calibration_source": "logs/opportunity_winrates.json",
         "score_method": "既有规则的收益空间/风险启发式分 + 真实本地滚动胜率；分数不是收益保证或统计概率",
     }
-    OUT.parent.mkdir(parents=True, exist_ok=True)
-    # ★2026-08-14 #430 幂等：数据源未更新时本次扫描结果与上次相同 → 跳过写时间戳文件
-    #   （防 4h 链每轮重复写 1.8M opp_pool 文件累积膨胀，同 #413/#429 根治）
-    _unchanged = False
-    try:
-        import glob as _g, os as _os
-        def _fp(r):
-            _oc = sorted((o.get("code"), o.get("score")) for o in r.get("opportunities", []))
-            _pc = sorted((p.get("code"), p.get("score")) for p in r.get("pitch", []))
-            return (r.get("date"), r.get("n"), r.get("stats"), _oc, _pc)
-        _prev = sorted(_g.glob(str(OUT.parent / "opp_pool_*.json")), key=_os.path.getmtime)
-        if _prev:
-            with open(_prev[-1], encoding="utf-8") as _f:
-                _old = json.load(_f)
-            if _fp(_old) == _fp(result):
-                _unchanged = True
-    except Exception:
-        _unchanged = False
-    if not _unchanged:
-        OUT.write_text(json.dumps(json_safe(result), ensure_ascii=False, indent=1), encoding="utf-8")
+    _save_pool(result, pipeline_receipt=pipeline_receipt, verified_sha256=verified_sha256)
     return result
 
 
@@ -2361,9 +2372,12 @@ def main():
     ap.add_argument("--types", type=str, default=None, help="逗号分隔机会类型")
     ap.add_argument("--date", type=str, default=None)
     ap.add_argument("--pitch", action="store_true", help="输出 Pitch 候选")
+    ap.add_argument("--pipeline-receipt", type=Path, help="写入本轮研究验收的产物路径及完整摘要")
+    ap.add_argument("--verified-sha256", help="流水线已验收的同日机会池摘要")
     args = ap.parse_args()
     types = args.types.split(",") if args.types else None
-    r = scan(types=types, date=args.date, pitch_only=args.pitch)
+    r = scan(types=types, date=args.date, pitch_only=args.pitch,
+             pipeline_receipt=args.pipeline_receipt, verified_sha256=args.verified_sha256)
     if "error" in r:
         print(f"[错误] {r['error']}")
         return 1

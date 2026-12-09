@@ -1,6 +1,8 @@
+import hashlib
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -192,6 +194,16 @@ class ResearchIntegrityTests(unittest.TestCase):
                 # the environment-only fixture does not isolate this fallback.
                 latest_cache.return_value.latest_trade_date.return_value=dates[-1]
                 result = scan.scan(types=["event"], date=dates[-1], pitch_only=True)
+                first_pool = scan.OUT
+                digest = hashlib.sha256(first_pool.read_bytes()).hexdigest()
+                receipt = self.root / "scan-receipt.json"
+                argv = ["scan", "--types", "event", "--date", dates[-1], "--pitch",
+                        "--pipeline-receipt", str(receipt), "--verified-sha256", digest]
+                with patch.object(sys, "argv", argv), patch.object(scan, "OUT", first_pool.with_name("opp_pool_2.json")):
+                    self.assertEqual(scan.main(), 0)
+                    self.assertFalse(scan.OUT.exists())
+                self.assertEqual(json.loads(receipt.read_text()), {
+                    "path": str(first_pool.relative_to(self.root)), "sha256": digest, "reused": True})
         finally:
             os.chdir(previous_cwd)
         self.assertNotIn("error", result)
