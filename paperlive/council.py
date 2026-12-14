@@ -498,6 +498,23 @@ def validate_execution_plan(plan, cfg):
     return True
 
 
+def _round_call_budget(seconds_left, stage, route, retry, routes, caps, default_cap):
+    cap = caps.get(route) or default_cap
+    if len(routes) == 1:
+        return min(seconds_left, cap)
+    if route == 'primary' and not retry:
+        if stage == 'analyst':
+            # Give the two mandatory roles equal access to the round on a healthy path.
+            return min(seconds_left / 2, cap)
+        # Keep a reviewer failover window proportional to the configured call caps.
+        backup_cap = caps.get(routes[1]) or default_cap
+        return min(seconds_left * cap / (cap + backup_cap), cap)
+    # After degradation, budget for this attempt, each later route and the
+    # mandatory reviewer if still analyzing. Fast responses release unused time.
+    slots = len(routes) - routes.index(route) + int(stage == 'analyst')
+    return min(seconds_left / slots, cap)
+
+
 class ReviewCouncil:
     def __init__(self, cfg, *, clock=time.monotonic):
         self.cfg, self.policy, self.clock = cfg, load_policy(cfg), clock
@@ -534,7 +551,9 @@ class ReviewCouncil:
                       if isinstance(row, dict)}
         routing = {'route': 'primary', 'format_retries_used': 0}
         trace['routes'] = {}
-        primary_timeout = self.cfg['ai'].get('primary_timeout_seconds')
+        routes = ['primary', *fallback_routes]
+        route_caps['primary'] = self.cfg['ai'].get('primary_timeout_seconds')
+        request_cap = self.cfg['ai']['timeout_seconds']
         if fallback_available and breaker is not None:
             open_until = breaker.open_until()
             if open_until:
@@ -554,9 +573,9 @@ class ReviewCouncil:
             failed = None
             while True:
                 current = self.clock()
-                remaining = min(policy['max_duration_seconds'] - (current - started),
-                                self.cfg['ai']['timeout_seconds'] - (current - role_started))
-                if remaining <= 0:
+                round_left = policy['max_duration_seconds'] - (current - started)
+                role_left = request_cap - (current - role_started)
+                if min(round_left, role_left) <= 0:
                     if failed is not None:
                         trace['retry_skipped_reason'] = 'budget_exhausted'
                     raise ValueError('角色分析超过调用有效预算')
@@ -572,11 +591,8 @@ class ReviewCouncil:
                         'role_id': role['id'], 'context_id': context_id,
                         'failed_request_id': failed['request_id'], 'retry_request_id': binding['request_id'],
                         'elapsed_seconds': round(current - started, 3), 'diagnostics': failed['diagnostics']})
-                if routing['route'] == 'primary' and primary_timeout:
-                    remaining = min(remaining, primary_timeout)
-                elif routing['route'] != 'primary' and route_caps.get(routing['route']):
-                    remaining = min(remaining, route_caps[routing['route']])
-                timeout = remaining
+                timeout = min(role_left, _round_call_budget(round_left, stage, routing['route'],
+                              failed is not None, routes, route_caps, request_cap))
                 route = {} if routing['route'] == 'primary' else {'route': routing['route']}
                 try:
                     response = request_json(system, deepcopy(data), max_tokens=maximum_tokens, timeout=timeout,

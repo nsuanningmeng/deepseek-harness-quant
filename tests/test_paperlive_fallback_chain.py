@@ -133,6 +133,65 @@ class FallbackChainTests(TestCase):
         self.run_chain(request)
         self.assertEqual([a[2] for a in self.attempts if a[1] == 'fallback'], [7, 7])
 
+    def run_timed_chain(self, failures, durations, *, breaker=None):
+        policy = yaml.safe_load(self.policy.read_text())
+        policy.update(max_duration_seconds=300, max_format_retries=1)
+        self.policy.write_text(yaml.safe_dump(policy))
+        self.cfg['strategy']['max_plan_age_seconds'] = 330
+        self.cfg['ai'].update(timeout_seconds=240, primary_timeout_seconds=150)
+        request = self.scripted(failures, caps={'timeout_seconds': 90})
+        elapsed = 0
+        steps = iter(durations)
+
+        def timed(system, data, **kwargs):
+            nonlocal elapsed
+            seconds = next(steps)
+            if seconds is None:
+                seconds = kwargs['timeout']  # Deadline reached on this call.
+            self.assertLessEqual(seconds, kwargs['timeout'])
+            elapsed += seconds
+            return request(system, data, **kwargs)
+
+        return ReviewCouncil(self.cfg, clock=lambda: elapsed).run(
+            self.snapshot, timed, fallback_routes=['fallback', 'fallback2'], breaker=breaker)
+
+    def test_timed_out_analysts_leave_last_model_time_for_both_roles(self):
+        plan = self.run_timed_chain(
+            {('analyst', 'primary'): [err('timeout')], ('analyst', 'fallback'): [err('timeout')]},
+            [None, None, 45, 40])
+        self.assertEqual(self.attempts, [('analyst', 'primary', 150), ('analyst', 'fallback', 50),
+                                         ('analyst', 'fallback2', 50), ('reviewer', 'fallback2', 55)])
+        self.assertTrue(validate_execution_plan(plan, self.cfg))
+
+    def test_breaker_open_last_analyst_cannot_spend_reviewer_budget(self):
+        breaker = Mock()
+        breaker.open_until.return_value = '2099-01-01T00:00:00+08:00'
+        with self.assertRaises(CouncilError) as caught:
+            self.run_timed_chain(
+                {('analyst', 'fallback'): [err('timeout')], ('analyst', 'fallback2'): [err('timeout')]},
+                [None, None], breaker=breaker)
+        self.assertEqual(self.attempts, [('analyst', 'fallback', 90), ('analyst', 'fallback2', 105)])
+        self.assertEqual(caught.exception.council['elapsed_seconds'], 195)
+        self.assertIsNone(caught.exception.council['reviewer'])
+        self.assertEqual(caught.exception.council['approved_proposal_ids'], [])
+
+    def test_fallback_format_retry_and_reviewer_leave_next_route_time(self):
+        plan = self.run_timed_chain(
+            {('analyst', 'primary'): [err('timeout')],
+             ('analyst', 'fallback'): [_base.CouncilTests.malformed_json_error()],
+             ('reviewer', 'fallback'): [err('timeout')]}, [None, 33, 24, None, 40])
+        self.assertEqual(self.attempts, [('analyst', 'primary', 150), ('analyst', 'fallback', 50),
+                                         ('analyst', 'fallback', 39), ('reviewer', 'fallback', 46.5),
+                                         ('reviewer', 'fallback2', 46.5)])
+        self.assertEqual(len(plan['council']['format_retries']), 1)
+        self.assertTrue(validate_execution_plan(plan, self.cfg))
+
+    def test_primary_reviewer_deadline_leaves_time_for_fallback(self):
+        plan = self.run_timed_chain({('reviewer', 'primary'): [err('timeout')]}, [144, None, 20])
+        self.assertEqual(self.attempts, [('analyst', 'primary', 150), ('reviewer', 'primary', 97.5),
+                                         ('reviewer', 'fallback', 29.25)])
+        self.assertTrue(validate_execution_plan(plan, self.cfg))
+
     def test_fallback_models_enter_fingerprint(self):
         self.scripted({})
         before = config_fingerprint(self.cfg)
