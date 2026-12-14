@@ -120,7 +120,8 @@ def _failure_kind(detail):
     detail = str(detail).lower()
     for kind, hints in (
         ('timeout', ('timeout', 'timed out')),
-        ('network', ('network is unreachable', 'connection refused', 'connection reset', 'name resolution', 'nodename', 'certificate')),
+        ('network', ('network is unreachable', 'connection refused', 'connection reset', 'name resolution',
+                     'nodename', 'certificate', 'ssl', 'tls')),
         ('permission', ('没有该接口访问权限', '权限不足', 'permission denied', '凭据不可读')),
         ('invalid_response', ('turnover', 'cannot be verified', 'limit mismatch', '不一致', '无法验证')),
     ):
@@ -218,7 +219,7 @@ def _failed_plan(exc, plan, now):
     from .council import CouncilError
     plan_trace = plan.get('council') if isinstance(plan, dict) else None
     trace = deepcopy(getattr(exc, 'council', None) or plan_trace or {})
-    diagnostics = trace.get('transport_error') or getattr(exc, 'transport_diagnostics', {})
+    diagnostics = trace.get('validation_error') or trace.get('transport_error') or getattr(exc, 'transport_diagnostics', {})
     stage = 'execution' if plan is not None else 'planner'
     if trace and plan is None:
         stage = 'reviewer' if trace.get('analyst') else 'analyst'
@@ -247,6 +248,8 @@ def _failed_plan(exc, plan, now):
     field = diagnostics.get('field')
     if category == 'invalid_text_field' and field in ('提案依据', '复核依据', '摘要'):
         detail += f' ({field})'
+    if category == 'validation_failed' and diagnostics.get('check'):
+        detail += ' (' + diagnostics['check'] + ')'
 
     record = {'asof': now.isoformat(), 'orders': [], 'execution': 'not_executed',
               'error': detail, 'execution_error': detail}
@@ -435,6 +438,7 @@ def run(cfg=None, once=False):
             now = datetime.now(SHANGHAI)
             error = None
             issue = None
+            quote_gap_session = None
             write_blocked = False
             eligible = {}
             stage = 'universe'
@@ -456,6 +460,14 @@ def run(cfg=None, once=False):
                     if symbols and not quotes:
                         error = feed.status.get('quotes', {}).get('last_error') or 'Tushare 尚未返回可验证的实时盘口'
                         issue = ('quotes', _failure_kind(error))
+                        # Keep the verified trading window for acceptance only. Empty
+                        # books fail both quotes and executable; execution stays closed.
+                        errors = feed.status.get('quotes', {}).get('errors', {})
+                        if (session.get('open') is True and session.get('calendar_verified') is True
+                                and not session.get('calendar_cache_stale') and not session.get('error')
+                                and issue[1] in {'timeout', 'network'} and isinstance(errors, dict)
+                                and all(_failure_kind(e) in {'timeout', 'network'} for e in errors.values())):
+                            quote_gap_session = session.copy()
                     elif not session.get('calendar_verified'):
                         error = session.get('error') or 'Tushare 交易日历尚未核实'
                         issue = ('calendar', _failure_kind(error))
@@ -479,15 +491,16 @@ def run(cfg=None, once=False):
                 calendar = getattr(feed, '_calendar', None) or {}
                 if not calendar and hasattr(feed, '_read_cache'):
                     calendar = feed._read_cache('calendar.json') or {}
-                activation = gate.evaluate(before, quotes, eligible, session, feed.status,
+                gate_session = quote_gap_session or session
+                activation = gate.evaluate(before, quotes, eligible, gate_session, feed.status,
                                            calendar.get('dates', {}), ai, datetime.now(SHANGHAI))
                 paused = Path(cfg['risk']['kill_switch_file']).exists()
                 buy_ready = (error is None and not feed.status.get('universe', {}).get('cache_stale', True)
                              and activation.get('ready') is True)
                 session['buy_ready'] = buy_ready
                 session['research_target_date'] = activation.get('target_date')
-                data_gaps = (_transient_readiness_failures(activation, session, feed.status)
-                             if error is None and not paused else set())
+                data_gaps = (_transient_readiness_failures(activation, gate_session, feed.status)
+                             if not paused and (error is None or quote_gap_session is not None) else set())
                 if data_gaps:
                     unready_polls = min(unready_polls + 1, TRANSIENT_CANCEL_POLLS)
                 else:

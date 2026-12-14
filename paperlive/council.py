@@ -1,6 +1,7 @@
 """Two-role research review with deterministic approval and no trading tools."""
 from copy import deepcopy
 from datetime import datetime
+from decimal import InvalidOperation
 import hashlib
 import json
 from pathlib import Path
@@ -155,6 +156,13 @@ def _evidence_catalog(snapshot):
     return sorted(result)
 
 
+class _RoleValidationError(ValueError):
+    """A failed model-output check, distinct from a local integrity failure."""
+    def __init__(self, check, message):
+        super().__init__(message)
+        self.transport_diagnostics = {'category': 'validation_failed', 'phase': 'role_validation', 'check': check}
+
+
 class _RoleTextError(ValueError):
     def __init__(self, field):
         super().__init__('角色输出的' + field + '为空或超长')
@@ -168,46 +176,57 @@ def _text(value, field, limit=SUMMARY_LIMIT):
 
 
 def _references(value, catalog, *, nonempty=True):
-    if (not isinstance(value, list) or len(value) > 12 or any(not isinstance(item, str) for item in value)
-            or len(set(value)) != len(value) or not set(value) <= set(catalog) or nonempty and not value):
-        raise ValueError('角色引用了输入中不存在或重复的证据')
+    if not isinstance(value, list) or len(value) > 12 or any(not isinstance(item, str) for item in value):
+        raise _RoleValidationError('evidence_refs_shape', '角色证据列表结构或数量无效')
+    if nonempty and not value:
+        raise _RoleValidationError('evidence_refs_empty', '角色证据列表不能为空')
+    if len(set(value)) != len(value):
+        raise _RoleValidationError('evidence_refs_duplicate', '角色引用了重复的证据')
+    if not set(value) <= set(catalog):
+        raise _RoleValidationError('evidence_refs_unknown', '角色引用了输入中不存在的证据')
     return list(value)
 
 
 def _envelope(value, *, stage):
     collection = 'proposals' if stage == 'analyst' else 'reviews'
     if not isinstance(value, dict) or set(value) != {'summary', collection}:
-        raise ValueError('角色输出包含未知或缺失字段')
+        raise _RoleValidationError('envelope_fields', '角色输出包含未知或缺失字段')
     return _text(value.get('summary'), '摘要')
 
 
 def _proposals(value, snapshot, maximum):
     if not isinstance(value, list) or len(value) > maximum:
-        raise ValueError('分析提案数量或结构无效')
+        raise _RoleValidationError('proposals_shape', '分析提案数量或结构无效')
     allowed = {row['symbol'] for row in snapshot.get('candidates', [])}
     owned = {row['symbol'] for row in snapshot.get('positions', []) if row.get('symbol')}
     output, seen, intents = [], set(), set()
     for row in value:
         if not isinstance(row, dict):
-            raise ValueError('分析提案必须是结构化对象')
+            raise _RoleValidationError('proposal_object', '分析提案必须是结构化对象')
         if set(row) != {'proposal_id', 'side', 'symbol', 'quantity', 'limit_price', 'reason', 'evidence_refs'}:
-            raise ValueError('分析提案包含未知或缺失字段')
+            raise _RoleValidationError('proposal_fields', '分析提案包含未知或缺失字段')
         identity = row.get('proposal_id')
         if not isinstance(identity, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,32}', identity) or identity in seen:
-            raise ValueError('分析提案编号无效或重复')
+            raise _RoleValidationError('proposal_id', '分析提案编号无效或重复')
         side, symbol, quantity = row.get('side'), row.get('symbol'), row.get('quantity')
-        if (side not in ('BUY', 'SELL') or type(quantity) is not int or quantity <= 0
-                or symbol not in (allowed if side == 'BUY' else owned)):
-            raise ValueError('分析提案超出允许证券、方向或数量范围')
+        if side not in ('BUY', 'SELL'):
+            raise _RoleValidationError('proposal_side', '分析提案方向无效')
+        if type(quantity) is not int or quantity <= 0:
+            raise _RoleValidationError('proposal_quantity', '分析提案数量无效')
+        if not isinstance(symbol, str) or symbol not in (allowed if side == 'BUY' else owned):
+            raise _RoleValidationError('proposal_symbol', '分析提案超出允许证券范围')
         if (side, symbol) in intents:
-            raise ValueError('同一方向和证券的提案重复')
-        price = D(row.get('limit_price', 0))
+            raise _RoleValidationError('proposal_duplicate', '同一方向和证券的提案重复')
+        try:
+            price = D(row.get('limit_price', 0))
+        except (InvalidOperation, ValueError):
+            raise _RoleValidationError('proposal_limit_price', '分析提案限价无效') from None
         if price <= 0:
-            raise ValueError('分析提案限价无效')
+            raise _RoleValidationError('proposal_limit_price', '分析提案限价无效')
         refs = _references(row.get('evidence_refs'), snapshot['evidence_catalog'])
         required = ('quote:' if side == 'BUY' else 'position:') + symbol
         if required not in refs:
-            raise ValueError('提案缺少相应证券的报价或持仓证据')
+            raise _RoleValidationError('proposal_symbol_evidence', '提案缺少相应证券的报价或持仓证据')
         output.append({'proposal_id': identity, 'side': side, 'symbol': symbol,
                        'quantity': quantity, 'limit_price': str(price),
                        'reason': _text(row.get('reason'), '提案依据', REASON_LIMIT), 'evidence_refs': refs})
@@ -218,22 +237,24 @@ def _proposals(value, snapshot, maximum):
 
 def _reviews(value, proposals, snapshot):
     if not isinstance(value, list) or len(value) != len(proposals):
-        raise ValueError('复核必须逐项覆盖所有原始提案')
+        raise _RoleValidationError('review_coverage', '复核必须逐项覆盖所有原始提案')
     indexed = {row['proposal_id']: row for row in proposals}
     output, seen = [], set()
     for row in value:
         if not isinstance(row, dict):
-            raise ValueError('复核必须是结构化对象')
+            raise _RoleValidationError('review_object', '复核必须是结构化对象')
         identity = row.get('proposal_id')
-        if identity not in indexed or identity in seen or row.get('decision') not in ('approve', 'reject'):
-            raise ValueError('复核提案编号未知、重复或结论无效')
+        if not isinstance(identity, str) or identity not in indexed or identity in seen:
+            raise _RoleValidationError('review_proposal_id', '复核提案编号未知或重复')
+        if row.get('decision') not in ('approve', 'reject'):
+            raise _RoleValidationError('review_decision', '复核结论无效')
         # A reviewer may only accept or veto the original order, never replace it.
         if set(row) != {'proposal_id', 'decision', 'reason', 'evidence_refs'}:
-            raise ValueError('复核角色不得修改或新增委托参数')
+            raise _RoleValidationError('review_fields', '复核角色不得修改或新增委托参数')
         refs = _references(row.get('evidence_refs'), snapshot['evidence_catalog'],
                            nonempty=row['decision'] == 'approve')
         if row['decision'] == 'approve' and not set(refs) & set(indexed[identity]['evidence_refs']):
-            raise ValueError('复核批准未关联原提案的证据')
+            raise _RoleValidationError('review_evidence_link', '复核批准未关联原提案的证据')
         output.append({'proposal_id': identity, 'decision': row['decision'],
                        'reason': _text(row.get('reason'), '复核依据', REASON_LIMIT), 'evidence_refs': refs})
         seen.add(identity)
@@ -246,7 +267,7 @@ def _role_record(value, role, snapshot, maximum, analysis=None):
     if stage == 'analyst':
         record['proposals'] = _proposals(value.get('proposals'), snapshot, maximum)
         if snapshot['verification_only'] and record['proposals']:
-            raise ValueError('角色连通验证不得生成提案')
+            raise _RoleValidationError('verification_proposals', '角色连通验证不得生成提案')
     else:
         record['reviews'] = _reviews(value.get('reviews'), analysis['proposals'], snapshot)
     return record
@@ -565,7 +586,7 @@ class ReviewCouncil:
                                        'context_id': context_id}]
         maximum = min(policy['max_decisions'], self.cfg['strategy']['max_orders_per_plan'])
         def call(role, analysis=None):
-            from .planner import AiRequestError, validate_bound_json_response
+            from .planner import AiConnectionChanged, AiRequestError, BoundJsonResponse, validate_bound_json_response
             role_started = self.clock()
             system, data, schema = _role_request(policy, role, snapshot, context_id, asof, maximum, analysis)
             maximum_tokens = min(policy['max_response_tokens'], self.cfg['ai']['max_tokens'])
@@ -594,28 +615,47 @@ class ReviewCouncil:
                 timeout = min(role_left, _round_call_budget(round_left, stage, routing['route'],
                               failed is not None, routes, route_caps, request_cap))
                 route = {} if routing['route'] == 'primary' else {'route': routing['route']}
+                attempt = {'route': routing['route']}
+                trace.pop('transport_error', None)
+                check = 'request'
                 try:
                     response = request_json(system, deepcopy(data), max_tokens=maximum_tokens, timeout=timeout,
                                             response_format=deepcopy(schema), binding=deepcopy(binding), **route)
+                    if isinstance(response, BoundJsonResponse):
+                        if response.requested_model:
+                            attempt['model'] = response.requested_model
+                        status = response.http_status
+                        if type(status) is int and 100 <= status <= 599:
+                            attempt['http_status'] = status
+                    check = 'round_budget'
                     if self.clock() - started > policy['max_duration_seconds']:
                         raise ValueError('双角色分析超过计划有效预算')
+                    check = 'role_budget'
                     if self.clock() - role_started > self.cfg['ai']['timeout_seconds']:
                         raise ValueError('角色分析超过调用有效预算')
+                    check = 'config_fingerprint'
                     if config_fingerprint(self.cfg) != policy['config_fingerprint']:
                         raise ValueError('角色或风控配置在分析期间改变')
+                    check = 'response_receipt'
                     value = validate_bound_json_response(response, system, data, binding=binding,
                         provider=self.cfg['ai']['provider'], max_tokens=maximum_tokens, response_format=schema,
                         reasoning_effort=route_reasoning_effort(self.cfg['ai'], routing['route']))
+                    model = response.receipt['model']
+                    attempt.setdefault('model', model)
+                    check = 'receipt_timeout'
                     if response.receipt['timeout_seconds'] != timeout:
                         raise ValueError('角色请求预算与收据不一致')
-                    model = response.receipt['model']
+                    check = 'reviewer_model'
                     if stage == 'reviewer' and routing['route'] == 'primary' and model != trace['models']['analyst']:
                         raise ValueError('两角色使用了不同模型')
+                    check = 'role_record'
                     record = _role_record(_role_body(value, role['stage']), role, snapshot, maximum, analysis)
-                    if breaker is not None and routing['route'] == 'primary':
-                        breaker.record_success()
-                    break
-                except (AiRequestError, _RoleTextError) as exc:
+                except (AiRequestError, _RoleTextError, _RoleValidationError) as exc:
+                    # Preserve the original strict retry proof. Add local attempt
+                    # metadata only to diagnostics for failed and abandoned routes.
+                    diagnostics = {**deepcopy(exc.transport_diagnostics), **attempt}
+                    key = 'validation_error' if isinstance(exc, _RoleValidationError) else 'transport_error'
+                    trace[key] = {'stage': stage, **diagnostics}
                     if exc.transport_diagnostics.get('category') == 'empty_completion':
                         trace.setdefault('empty_completions', []).append({
                             'stage': stage, 'route': routing['route'], 'request_id': binding['request_id'],
@@ -633,23 +673,21 @@ class ReviewCouncil:
                         else:
                             next_route = fallback_routes[0]
                             if breaker is not None:
-                                state = breaker.record_failure(exc.transport_diagnostics)
+                                state = breaker.record_failure(diagnostics)
                                 if state.get('opened_at'):
                                     trace['primary_breaker_opened'] = {'open_until': state['open_until']}
-                        # Any model failure (timeout/empty/HTTP 4xx/5xx/truncated/invalid JSON after the
-                        # format retry) switches this role straight to the next model in the chain, with
-                        # no same-model retry: same input, schema and origin, a fresh request identity, and
-                        # only the remaining total budget. The last model failing ends the round.
+                        # Schema and evidence failures go straight to the next route.
+                        # As for transport failures, never reuse or repair a failed answer.
                         abandoned = [r for r in trace['format_retries'] if r['stage'] == stage]
                         trace['format_retries'] = [r for r in trace['format_retries'] if r['stage'] != stage]
                         trace.setdefault('fallbacks', []).append({
                             'stage': stage, 'role_id': role['id'], 'context_id': context_id,
                             'failed_request_id': binding['request_id'],
                             'elapsed_seconds': round(self.clock() - started, 3),
-                            'diagnostics': deepcopy(exc.transport_diagnostics),
+                            'diagnostics': diagnostics,
                             'abandoned_format_retries': abandoned,
                             'from_route': routing['route'], 'to_route': next_route})
-                        trace['transport_error'] = {'stage': stage, **deepcopy(exc.transport_diagnostics)}
+                        trace.pop(key)
                         routing['route'] = next_route
                         role_started = self.clock()
                         failed = None
@@ -659,14 +697,22 @@ class ReviewCouncil:
                     # The failed response itself is never repaired or reused.
                     failed = {'request_id': binding['request_id'],
                               'diagnostics': deepcopy(exc.transport_diagnostics)}
-                    trace['transport_error'] = {
-                        'stage': 'analyst' if role['stage'] == 'analysis' else 'reviewer',
-                        **deepcopy(exc.transport_diagnostics)}
+                except ValueError as exc:
+                    # Local checks never authorize a retry or a route change.
+                    if isinstance(exc, AiConnectionChanged):
+                        check = 'connection_changed'
+                        attempt.update(exc.diagnostics)
+                    trace['validation_error'] = {'stage': stage, 'phase': 'local_validation',
+                                                 'category': 'validation_failed', 'check': check, **attempt}
+                    raise
+                else:
+                    if breaker is not None and routing['route'] == 'primary':
+                        breaker.record_success()
+                    break
             models = trace.setdefault('models', {})
             models[stage] = model
             trace['routes'][stage] = routing['route']
             trace['model'] = models['analyst'] if stage == 'analyst' else _combined_model(models)
-            trace.pop('transport_error', None)
             transport = {'raw_response': deepcopy(value), 'raw_content': response.raw_content,
                          'receipt': deepcopy(response.receipt)}
             return {**record, 'transport': transport}
@@ -687,14 +733,6 @@ class ReviewCouncil:
                 validate_execution_plan(result, self.cfg)
             return result
         except Exception as exc:
-            from .planner import AiRequestError
-            if isinstance(exc, (AiRequestError, _RoleTextError)):
-                trace['transport_error'] = {'stage': 'reviewer' if trace.get('analyst') else 'analyst',
-                                            **deepcopy(exc.transport_diagnostics)}
-            elif not trace.get('retry_skipped_reason'):
-                # A later local failure supersedes prior transport diagnostics.
-                # If no retry was sent, retain the last response alongside its skip reason.
-                trace.pop('transport_error', None)
             trace.update(status='failed', elapsed_seconds=round(self.clock() - started, 3),
                          error=str(exc)[:250] if isinstance(exc, ValueError) else '双角色调用未完成，本轮停止提交')
             raise CouncilError(trace['error'], trace) from None

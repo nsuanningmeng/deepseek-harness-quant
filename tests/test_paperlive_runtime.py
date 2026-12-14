@@ -420,6 +420,74 @@ class PaperRuntimeTests(TestCase):
         self.assertEqual(sum(e['event'] == 'orders_waiting_for_quotes' for e in events), 1)
         self.assertEqual(sum(e['event'] == 'order_quote_wait_ended' for e in events), 1)
 
+    def test_verified_quote_transport_gap_holds_until_recovery_or_third_poll(self):
+        from paperlive.activation import quote_acceptance
+        from tests.test_paperlive_ledger import quote
+        self.cfg['market']['provider'] = 'tencent_tushare'
+        for recovered in (True, False):
+            with self.subTest(recovered=recovered):
+                fixtures = self._open_runner_fixtures()
+                ledger, feed, _ = fixtures
+                errors = iter([None, '[SSL: UNEXPECTED_EOF_WHILE_READING]', 'timed out',
+                               None if recovered else 'connection reset'])
+
+                def poll(symbols):
+                    error = next(errors)
+                    feed.status['quotes'] = {'last_error': error, 'errors': {s: error for s in symbols if error}}
+                    return {} if error else {SECURITY.symbol: quote(START, SECURITY)}
+
+                def evaluate(before, quotes, instruments, session, status, calendar, ai, now):
+                    book = quote_acceptance(self.cfg, quotes, instruments, now)
+                    checks = {'quotes': book['ok'], 'executable': bool(book['tradable']), 'session': session['open']}
+                    return self._activation(*(key for key, ok in checks.items() if not ok))
+
+                feed.quotes = poll
+                writes = self._run_polls(fixtures, evaluate, sleeps=[None, None, None, StopTestLoop()])
+                self.assertEqual([s['market']['execution_hold']['active'] for s in writes], [False, True, True, False])
+                for state in writes[1:3]:
+                    self.assertFalse(state['activation']['ready'])
+                    self.assertFalse(state['market']['open'])
+                    self.assertFalse(state['market']['buy_ready'])
+                    self.assertEqual(state['market']['execution_hold']['order_ids'], ['fixture-order'])
+                    self.assertEqual(state['eligible_symbols'], [])
+                self.assertEqual(ledger.cancel_reasons, [] if recovered else ['activation_not_ready'])
+                self.assertEqual(len(ledger.match_calls), 2 if recovered else 1)
+
+    def test_empty_quote_transport_cannot_mask_other_failures_or_pause(self):
+        self.cfg['market']['provider'] = 'tencent_tushare'
+        for failure in ('account', 'closed', 'calendar', 'stale', 'permission', 'unknown', 'mixed', 'stop'):
+            with self.subTest(failure=failure):
+                (self.root / 'STOP').unlink(missing_ok=True)
+                fixtures = self._open_runner_fixtures()
+                ledger, feed, _ = fixtures
+                quote = SimpleNamespace(timestamp=START, to_dict=lambda: {'symbol': SECURITY.symbol})
+                feed.quotes = Mock(side_effect=[{SECURITY.symbol: quote}, {}, {}])
+                session = feed.session(START)
+                final_session = {**session, 'open': failure != 'closed', 'calendar_verified': failure != 'calendar',
+                                 'calendar_cache_stale': failure == 'stale'}
+                feed.session = Mock(side_effect=[session.copy(), session.copy(), final_session])
+                feed.status['quotes'] = {'last_error': 'SSL error'}
+
+                def wait(_):
+                    if feed.quotes.call_count == 2:
+                        if failure == 'stop':
+                            (self.root / 'STOP').touch()
+                        elif failure == 'mixed':
+                            feed.status['quotes']['errors'] = {SECURITY.symbol: 'limit mismatch'}
+                        elif failure in ('permission', 'unknown'):
+                            feed.status['quotes']['last_error'] = 'permission denied' if failure == 'permission' else '?'
+                    if feed.quotes.call_count == 3:
+                        raise StopTestLoop()
+
+                gap = self._activation('quotes', 'executable')
+                final = self._activation('quotes', 'executable', 'account') if failure == 'account' else gap
+                writes = self._run_polls(fixtures, [self._activation(), gap, final], sleeps=wait)
+                self.assertTrue(writes[1]['market']['execution_hold']['active'])
+                self.assertFalse(writes[2]['market']['execution_hold']['active'])
+                expected = 'kill_switch_active' if failure == 'stop' else 'activation_not_ready'
+                self.assertEqual(ledger.cancel_reasons, [expected])
+                self.assertEqual(len(ledger.match_calls), 1)
+
     def test_third_consecutive_data_gap_cancels_buy_without_matching(self):
         fixtures = self._open_runner_fixtures()
         ledger = fixtures[0]

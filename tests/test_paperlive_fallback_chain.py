@@ -10,6 +10,7 @@ import yaml
 from paperlive.config import fallback_chain, fallback_route, load_config
 from paperlive.council import CouncilError, ReviewCouncil, config_fingerprint, validate_execution_plan
 from paperlive.planner import AiPlanner, AiRequestError, bind_json_response
+from paperlive.runtime import _failed_plan
 from tests import test_paperlive_council as _base
 from tests import test_paperlive_planner as _planner
 
@@ -23,13 +24,17 @@ def err(category='http_error', status=None, **extra):
     return AiRequestError(category, diagnostics)
 
 
+def configure_chain(cfg, caps=None):
+    cfg['ai'].pop('fallback', None)
+    cfg['ai']['fallbacks'] = [{'model': 'backup-model', 'apiKeyEnv': 'BACKUP_KEY', **(caps or {})},
+                              {'model': 'backup2-model', 'apiKeyEnv': 'BACKUP2_KEY'}]
+
+
 class FallbackChainTests(TestCase):
     setUp = _base.CouncilTests.setUp
 
-    def scripted(self, failures, caps=None):
-        self.cfg['ai'].pop('fallback', None)
-        self.cfg['ai']['fallbacks'] = [{'model': 'backup-model', 'apiKeyEnv': 'BACKUP_KEY', **(caps or {})},
-                                       {'model': 'backup2-model', 'apiKeyEnv': 'BACKUP2_KEY'}]
+    def scripted(self, failures, caps=None, *, mutate=None):
+        configure_chain(self.cfg, caps)
         self.attempts = []
         def request(system, data, route='primary', **budget):
             stage = 'reviewer' if 'analysis' in data else 'analyst'
@@ -42,6 +47,8 @@ class FallbackChainTests(TestCase):
                 out['proposals'] = [deepcopy(self.proposal)]
             else:
                 out['reviews'] = [deepcopy(self.review)]
+            if mutate:
+                mutate(stage, route, out)
             return bind_json_response(system, data, out, binding=budget['binding'],
                 provider=self.cfg['ai']['provider'], model=MODELS[route],
                 max_tokens=budget['max_tokens'], timeout=budget['timeout'],
@@ -101,6 +108,126 @@ class FallbackChainTests(TestCase):
             self.run_chain(request)
         self.assertEqual(caught.exception.council['transport_error']['http_status'], 504)
         self.assertEqual([a[1] for a in self.attempts], ['primary', 'fallback', 'fallback2'])
+
+    def test_invalid_role_output_switches_route_without_repair_or_extra_format_retry(self):
+        _base.CouncilTests.format_retry_policy(self, 1)
+        for role, updates, check in (
+                ('analyst', {'extra': 'private-fixture'}, 'proposal_fields'),
+                ('analyst', {'symbol': []}, 'proposal_symbol'),
+                ('analyst', {'quantity': True}, 'proposal_quantity'),
+                ('analyst', {'limit_price': 'NaN'}, 'proposal_limit_price'),
+                ('analyst', {'limit_price': 'private-fixture'}, 'proposal_limit_price'),
+                ('analyst', {'evidence_refs': ['risk_policy']}, 'proposal_symbol_evidence'),
+                ('reviewer', {'proposal_id': []}, 'review_proposal_id'),
+                ('reviewer', {'quantity': 999}, 'review_fields'),
+                ('reviewer', {'evidence_refs': ['risk_policy']}, 'review_evidence_link')):
+            with self.subTest(role=role, check=check):
+                def mutate(stage, route, out):
+                    if stage == role and route == 'primary':
+                        out['summary'] = 'private-fixture'
+                        out['proposals' if stage == 'analyst' else 'reviews'][0].update(updates)
+                plan = self.run_chain(self.scripted({}, mutate=mutate))
+                trace = plan['council']
+                self.assertEqual([a[1] for a in self.attempts],
+                                 ['primary', 'fallback', 'fallback'] if role == 'analyst'
+                                 else ['primary', 'primary', 'fallback'])
+                switch, = trace['fallbacks']
+                self.assertEqual(switch['diagnostics']['check'], check)
+                self.assertEqual(switch['diagnostics']['model'], MODELS['primary'])
+                self.assertNotIn('http_status', switch['diagnostics'])
+                receipt = trace[role]['transport']['receipt']['binding']
+                self.assertNotEqual(switch['failed_request_id'], receipt['request_id'])
+                self.assertEqual(switch['context_id'], receipt['context_id'])
+                self.assertEqual(trace['format_retries'], [])
+                self.assertNotIn('validation_error', trace)
+                self.assertNotIn('private-fixture', json.dumps(trace))
+                self.assertTrue(validate_execution_plan(plan, self.cfg))
+
+    def failed_http_plan(self, content, *, connection_changed=False):
+        # Exercise the real HTTP-status, parser, receipt, and failure-record boundaries.
+        configure_chain(self.cfg)
+        planner = AiPlanner(self.cfg)
+        connections = {route: (self.cfg['ai']['allowed_origin'] + '/v1', 'synthetic', model)
+                       for route, model in MODELS.items()}
+        current = list(connections.values())
+        opener = PlannerChainTests.opener({'choices': [{'finish_reason': 'stop', 'message': {'content': content}}]})
+        with (patch.object(planner, '_current_connections', return_value=current,
+                           side_effect=[current, []] if connection_changed else None),
+              patch('paperlive.planner.build_opener', return_value=opener),
+              self.assertRaises(CouncilError) as caught):
+            self.run_chain(planner._council_request(connections))
+        self.assertEqual(opener.open.call_count, 1 if connection_changed else 3)
+        return _failed_plan(caught.exception, None, self.now)
+
+    def test_unencodable_model_json_keeps_status_and_switches_routes(self):
+        for literal in ('NaN', '1e999', r'"\ud800"'):
+            with self.subTest(literal=literal):
+                failed = self.failed_http_plan('{"private-fixture":' + literal + '}')
+                error = failed['council']['transport_error']
+                self.assertEqual(error['category'], 'invalid_json')
+                self.assertEqual(error['json_error_code'], 'noncanonical_model_json')
+                self.assertEqual(error['model'], MODELS['fallback2'])
+                self.assertEqual(error['http_status'], 200)
+                self.assertNotIn('private-fixture', json.dumps(failed))
+
+    def test_connection_change_after_http_200_stops_without_fallback(self):
+        failed = self.failed_http_plan('{"summary":"private-fixture","proposals":[]}', connection_changed=True)
+        trace = failed['council']
+        self.assertNotIn('fallbacks', trace)
+        self.assertNotIn('private-fixture', json.dumps(failed))
+        self.assertEqual(trace['validation_error']['check'], 'connection_changed')
+        self.assertEqual(trace['validation_error']['model'], MODELS['primary'])
+        self.assertEqual(trace['validation_error']['http_status'], 200)
+
+    def test_invalid_evidence_exhausts_routes_and_failed_file_has_only_local_diagnostics(self):
+        proposal = {**self.proposal, 'evidence_refs': ['private-fixture']}
+        failed = self.failed_http_plan(json.dumps({'summary': 'private-fixture', 'proposals': [proposal]}))
+        trace = failed['council']
+        self.assertEqual(failed['orders'], [])
+        self.assertEqual(failed['error'], 'analyst: validation_failed (evidence_refs_unknown)')
+        self.assertIsNone(trace['analyst'])
+        self.assertIsNone(trace['reviewer'])
+        self.assertNotIn('transport_error', trace)
+        errors = [entry['diagnostics'] for entry in trace['fallbacks']] + [trace['validation_error']]
+        self.assertEqual([(e['route'], e['model'], e['http_status'], e['check']) for e in errors],
+                         [(r, m, 200, 'evidence_refs_unknown') for r, m in MODELS.items()])
+        self.assertNotIn('private-fixture', json.dumps(failed))
+
+    def test_invalid_review_after_format_retry_does_not_accept_or_repeat_it(self):
+        _base.CouncilTests.format_retry_policy(self, 1)
+        def mutate(stage, route, out):
+            if stage == 'reviewer':
+                out['reviews'] = []
+        request = self.scripted({('reviewer', 'primary'): [_base.CouncilTests.malformed_json_error()]},
+                                mutate=mutate)
+        with self.assertRaises(CouncilError) as caught:
+            self.run_chain(request)
+        failed = _failed_plan(caught.exception, None, self.now)
+        trace = failed['council']
+        self.assertEqual([a[1] for a in self.attempts], ['primary'] * 3 + ['fallback', 'fallback2'])
+        self.assertEqual(len(trace['fallbacks'][0]['abandoned_format_retries']), 1)
+        self.assertEqual(trace['validation_error']['stage'], 'reviewer')
+        self.assertEqual(trace['validation_error']['check'], 'review_coverage')
+        self.assertEqual(set(trace['analyst']['transport']), {'receipt'})
+        self.assertNotIn('summary', trace['analyst'])
+        self.assertNotIn('reason', trace['analyst']['proposals'][0])
+        self.assertEqual(failed['orders'], [])
+
+    def test_receipt_failure_on_fallback_is_terminal_and_does_not_report_previous_503(self):
+        respond = self.scripted({('analyst', 'primary'): [err(status=503)]})
+        def corrupt(*args, **kwargs):
+            response = respond(*args, **kwargs)
+            response.receipt['binding']['request_id'] = '0' * 32
+            return response
+        with self.assertRaises(CouncilError) as caught:
+            self.run_chain(corrupt)
+        trace = caught.exception.council
+        self.assertEqual([a[1] for a in self.attempts], ['primary', 'fallback'])
+        self.assertEqual(trace['validation_error']['check'], 'response_receipt')
+        self.assertEqual(trace['validation_error']['route'], 'fallback')
+        self.assertEqual(trace['validation_error']['model'], MODELS['fallback'])
+        self.assertNotIn('http_status', trace['validation_error'])
+        self.assertNotIn('transport_error', trace)
 
     def test_non_transient_fallback_error_switches_without_retry(self):
         request = self.scripted({('analyst', 'primary'): [err(status=502)],
@@ -162,6 +289,25 @@ class FallbackChainTests(TestCase):
         self.assertEqual(self.attempts, [('analyst', 'primary', 150), ('analyst', 'fallback', 50),
                                          ('analyst', 'fallback2', 50), ('reviewer', 'fallback2', 55)])
         self.assertTrue(validate_execution_plan(plan, self.cfg))
+
+    def test_stream_200_then_timeout_then_503_stops_without_orders_or_another_call(self):
+        with self.assertRaises(CouncilError) as caught:
+            self.run_timed_chain({
+                ('analyst', 'primary'): [err('timeout', 200, phase='provider_stream')],
+                ('analyst', 'fallback'): [err('timeout')],
+                ('analyst', 'fallback2'): [err(status=503)]}, [None, None, 1])
+        self.assertEqual(self.attempts, [('analyst', 'primary', 150), ('analyst', 'fallback', 50),
+                                         ('analyst', 'fallback2', 50)])
+        failed = _failed_plan(caught.exception, None, self.now)
+        trace = failed['council']
+        self.assertEqual([f['diagnostics']['category'] for f in trace['fallbacks']], ['timeout', 'timeout'])
+        self.assertEqual(trace['fallbacks'][0]['diagnostics']['http_status'], 200)
+        self.assertNotIn('http_status', trace['fallbacks'][1]['diagnostics'])
+        self.assertEqual(trace['transport_error']['route'], 'fallback2')
+        self.assertEqual(failed['error'], 'analyst: http_error (HTTP 503)')
+        self.assertEqual(trace['elapsed_seconds'], 201)
+        self.assertEqual(trace['format_retries'], [])
+        self.assertEqual(failed['orders'], [])
 
     def test_breaker_open_last_analyst_cannot_spend_reviewer_budget(self):
         breaker = Mock()
@@ -244,7 +390,8 @@ class FallbackConfigTests(TestCase):
 class PlannerChainTests(TestCase):
     setUp = _planner.PlannerTests.setUp
 
-    def opener(self, body):
+    @staticmethod
+    def opener(body):
         response = Mock()
         response.status = 200
         response.geturl.return_value = 'https://new.lemonapi.site/v1/chat/completions'

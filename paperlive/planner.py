@@ -43,10 +43,14 @@ class BoundJsonResponse:
     value: dict
     raw_content: str
     receipt: dict
+    # Local observations for diagnostics, independent of the receipt being checked.
+    requested_model: str | None = None
+    http_status: int | None = None
 
 
 def bind_json_response(system, data, value, *, binding, model, provider,
-                       max_tokens, timeout, response_format=None, raw_content=None, reasoning_effort=None):
+                       max_tokens, timeout, response_format=None, raw_content=None, reasoning_effort=None,
+                       http_status=None):
     """Bind the parsed completion at the synchronous request boundary.
 
     This is an integrity/provenance record, not a claim that the model understood
@@ -65,7 +69,7 @@ def bind_json_response(system, data, value, *, binding, model, provider,
     # Detect accidental mutation of local metadata (including budgets). This is
     # an integrity checksum, not a signature against an attacker with file access.
     receipt['receipt_sha256'] = _json_digest(receipt)
-    return BoundJsonResponse(deepcopy(value), content, receipt)
+    return BoundJsonResponse(deepcopy(value), content, receipt, requested_model=model, http_status=http_status)
 
 
 def validate_bound_json_response(result, system, data, *, binding, provider,
@@ -108,6 +112,15 @@ class AiRequestError(ValueError):
         if 'http_status' in diagnostics:
             detail += ':HTTP' + str(diagnostics['http_status'])
         super().__init__('AI请求未通过（' + detail + '），本轮不下单')
+
+
+class AiConnectionChanged(ValueError):
+    """A local configuration failure must never trigger provider failover."""
+    def __init__(self, model, http_status=None):
+        super().__init__('AI配置已改变，本轮停止分析')
+        self.diagnostics = {'model': model}
+        if http_status is not None:
+            self.diagnostics['http_status'] = http_status
 
 
 # Compatibility profile from the two macOS arm64 Claude Code 2.1.119 print-mode POSTs.
@@ -488,7 +501,7 @@ class AiPlanner:
         claude = model.startswith('claude-')
         deadline = time.monotonic() + timeout if claude else None
         if connection not in self._current_connections():
-            raise ValueError('AI配置已改变，本轮停止分析')
+            raise AiConnectionChanged(model)
         # Freeze the public request before opening the connection. The receipt
         # below must describe precisely this invocation, not a later mutation.
         data = deepcopy(data)
@@ -498,7 +511,7 @@ class AiPlanner:
         if diagnostics is None:
             diagnostics = {}
         diagnostics.clear()
-        diagnostics.update(phase='transport', max_tokens=max_tokens, timeout_seconds=timeout)
+        diagnostics.update(phase='transport', model=model, max_tokens=max_tokens, timeout_seconds=timeout)
         if not claude:
             payload = _request_payload(system, data, model, max_tokens, response_format, reasoning_effort)
             request = Request(base + '/chat/completions', data=json.dumps(payload).encode(),
@@ -568,6 +581,14 @@ class AiPlanner:
             value = json.loads(text)
             if not isinstance(value, dict):
                 raise AiRequestError('json_object_required', diagnostics)
+            if binding is not None:
+                # json.loads can admit non-finite numbers and isolated surrogates.
+                # Classify only an unencodable answer here, never a bad local receipt.
+                try:
+                    _json_digest(value)
+                except ValueError:
+                    diagnostics['json_error_code'] = 'noncanonical_model_json'
+                    raise AiRequestError('invalid_json', diagnostics) from None
             if claude:
                 _remaining(deadline)
         except AiRequestError:
@@ -599,11 +620,12 @@ class AiPlanner:
         except Exception:
             raise AiRequestError('transport_failure', diagnostics) from None
         if connection not in self._current_connections():
-            raise ValueError('AI配置在分析期间改变，本轮不下单')
+            raise AiConnectionChanged(model, diagnostics.get('http_status'))
         if binding is not None:
             return bind_json_response(system, data, value, binding=binding, model=model,
                 provider=self.cfg['ai']['provider'], max_tokens=max_tokens, timeout=timeout,
-                response_format=response_format, raw_content=raw_content, reasoning_effort=reasoning_effort)
+                response_format=response_format, raw_content=raw_content, reasoning_effort=reasoning_effort,
+                http_status=diagnostics.get('http_status'))
         return value
 
     def _reasoning_effort(self, model):
