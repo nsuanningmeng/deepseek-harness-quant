@@ -20,6 +20,8 @@ from uuid import uuid4
 import json
 import yaml
 
+from .http_diagnostics import capture_http_error
+
 
 def _json_digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
@@ -105,7 +107,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class AiRequestError(ValueError):
-    """Only locally classified transport metadata may enter persisted errors."""
+    """Exception text is local. Redacted HTTP details stay in diagnostics only."""
     def __init__(self, category, diagnostics):
         self.transport_diagnostics = {**diagnostics, 'category': category}
         detail = category
@@ -499,7 +501,7 @@ class AiPlanner:
                       binding=None, diagnostics=None):
         base, key, model = connection
         claude = model.startswith('claude-')
-        deadline = time.monotonic() + timeout if claude else None
+        deadline = time.monotonic() + timeout
         if connection not in self._current_connections():
             raise AiConnectionChanged(model)
         # Freeze the public request before opening the connection. The receipt
@@ -596,6 +598,9 @@ class AiPlanner:
         except HTTPError as exc:
             if type(exc.code) is int and 100 <= exc.code <= 599:
                 diagnostics['http_status'] = exc.code
+            upstream = capture_http_error(exc, self.cfg['ai'].get('allowed_origin'), deadline, key)
+            if upstream:
+                diagnostics['upstream_error'] = upstream
             raise AiRequestError('http_error', diagnostics) from None
         except TimeoutError:
             raise AiRequestError('timeout', diagnostics) from None

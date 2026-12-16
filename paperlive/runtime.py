@@ -13,7 +13,7 @@ from autotrade.locking import ProcessLock
 from autotrade.monitoring import atomic_json, event
 from .config import load_config
 from .models import Quote, Instrument
-from .planner import AiPlanner
+from .planner import AiPlanner, AiRequestError
 from .activation import ActivationGate, public_activation, verify_ai_connection, ACTIVATION_CHECK_IDS
 
 SHANGHAI = ZoneInfo('Asia/Shanghai')
@@ -266,6 +266,10 @@ def _failed_plan(exc, plan, now):
                     row.pop('reason', None)
         trace.update(error=detail, execution_error=detail, execution_status='not_executed')
         record['council'] = trace
+    elif isinstance(exc, AiRequestError) and category == 'http_error' and diagnostics.get('upstream_error'):
+        # A single-model plan has no council trace to carry this diagnostic.
+        record['transport_error'] = {key: deepcopy(diagnostics[key]) for key in
+                                     ('category', 'phase', 'http_status', 'upstream_error') if key in diagnostics}
     return record
 
 
